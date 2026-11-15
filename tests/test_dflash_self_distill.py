@@ -206,6 +206,226 @@ def _prepare_dummy_batch(seq_len: int = 16, bsz: int = 1, hidden_size: int = 64)
     return input_ids, hidden_states, loss_mask, position_ids
 
 
+@pytest.mark.parametrize("recipe", ["dual", "teacher_kl", "gated", "gated_mean_scaled"])
+def test_cached_teacher_matches_online_loss_and_gradient(recipe):
+    model = _build_test_model(recipe=recipe)
+    batch = _prepare_dummy_batch()
+    torch.manual_seed(42)
+    cached = model.cache_teacher_outputs(*batch)
+    torch.manual_seed(42)
+    online_loss, _, _ = model(*batch)
+    online_loss.backward()
+    online_grad = model.draft_model.proj.weight.grad.clone()
+    model.zero_grad()
+    def fail_teacher(*args, **kwargs):
+        raise AssertionError("teacher must not run during cached training")
+    model.teacher_draft_model.forward = fail_teacher
+    offline_loss, _, _ = model(*batch, **cached)
+    offline_loss.backward()
+    torch.testing.assert_close(offline_loss, online_loss)
+    torch.testing.assert_close(model.draft_model.proj.weight.grad, online_grad)
+
+
+def test_cached_teacher_rejects_anchor_outside_supervised_response():
+    model = _build_test_model()
+    batch = _prepare_dummy_batch()
+    cached = model.cache_teacher_outputs(*batch)
+    cached["cached_anchors"][0, 0] = 0
+    with pytest.raises(ValueError, match="supervised"):
+        model(*batch, **cached)
+
+
+def test_offline_cache_round_trip_and_stale_source(tmp_path):
+    from src.train_VLM.cache_visual10_teacher import cache_split
+    from specforge.runtime.data_plane.offline_reader import OfflineManifestReader
+    from specforge.runtime.data_plane.feature_store import LocalFeatureStore
+    from specforge.algorithms.common.dflash_family_data import (
+        build_qwen25vl_collator, normalize_qwen25vl_offline_sample,
+    )
+    from specforge.runtime.contracts import TrainBatch
+    from specforge.training.strategies.base import DFlashTrainStrategy
+
+    source = tmp_path / "source"
+    source.mkdir()
+    batch = _prepare_dummy_batch()
+    raw = {"input_ids": batch[0][0], "hidden_states": batch[1][0],
+           "loss_mask": batch[2][0], "position_ids": batch[3][:, 0]}
+    feature = source / "sample.ckpt"
+    torch.save(raw, feature)
+    (source / "hidden_state_metadata.json").write_text("{}")
+    model = _build_test_model(recipe="dual")
+    output = tmp_path / "cached"
+    cache_split(source, output, model, {"identity": "test"}, device="cpu")
+    original_teacher = model.cache_teacher_outputs
+    def reject_recompute(*args, **kwargs):
+        raise AssertionError("completed cache should be reused")
+    model.cache_teacher_outputs = reject_recompute
+    cache_split(source, output, model, {"identity": "test"}, device="cpu")
+    model.cache_teacher_outputs = original_teacher
+    with pytest.raises(RuntimeError, match="contract differs"):
+        cache_split(source, output, model, {"identity": "changed"}, device="cpu")
+    assert (output / "teacher_cache_complete.json").is_file()
+    refs = OfflineManifestReader(str(output), strategy="dflash", feature_keys=(
+        "input_ids", "loss_mask", "hidden_states", "position_ids"
+    )).read()
+    assert len(refs) == 1
+    store = LocalFeatureStore("test")
+    tensors, handle = store.get(refs[0])
+    store.release(handle)
+    normalized = normalize_qwen25vl_offline_sample(tensors, max_len=16)
+    collated = build_qwen25vl_collator()([normalized])
+    assert "cached_teacher_output" in collated
+    loss, _, _ = model(**collated)
+    assert torch.isfinite(loss)
+    teacher_model = model.teacher_draft_model
+    model.offline_teacher = True
+    model.teacher_draft_model = None
+    step = DFlashTrainStrategy(model).forward_loss(
+        TrainBatch(sample_ids=["sample"], strategy="dflash", tensors=collated)
+    )
+    torch.testing.assert_close(step.loss, loss)
+    step.loss.backward()
+    assert model.draft_model.proj.weight.grad is not None
+    torch.save({**raw, "input_ids": raw["input_ids"] + 1}, feature)
+    with pytest.raises(ValueError, match="source.*changed"):
+        store.get(refs[0])
+    model.offline_teacher = False
+    model.teacher_draft_model = teacher_model
+    cache_split(source, output, model, {"identity": "test"}, device="cpu")
+    refreshed, handle = store.get(refs[0])
+    store.release(handle)
+    assert torch.equal(refreshed["input_ids"], raw["input_ids"] + 1)
+
+
+def test_offline_teacher_mode_requires_cached_tensors():
+    model = _build_test_model()
+    model.offline_teacher = True
+    model.teacher_draft_model = None
+    with pytest.raises(ValueError, match="requires cached"):
+        model(*_prepare_dummy_batch())
+
+
+def test_cached_student_mask_is_used_without_reselecting(monkeypatch):
+    import specforge.algorithms.common.dflash_self_distill as module
+    model = _build_test_model()
+    batch = _prepare_dummy_batch()
+    cached = model.cache_teacher_outputs(*batch)
+    expected, _, _ = model(*batch, **cached)
+    def fail_selector(*args, **kwargs):
+        raise AssertionError("cached student mask should avoid selecting again")
+    monkeypatch.setattr(module, "build_visual_context_keep_mask", fail_selector)
+    actual, _, _ = model(*batch, **cached)
+    torch.testing.assert_close(actual, expected)
+
+
+def test_cached_student_mask_rejects_missing_text():
+    model = _build_test_model()
+    batch = _prepare_dummy_batch()
+    cached = model.cache_teacher_outputs(*batch)
+    cached["cached_visual_keep_mask"][0, 0] = False
+    with pytest.raises(ValueError, match="text"):
+        model(*batch, **cached)
+
+
+def test_teacher_cache_contract_rejects_mismatch(tmp_path):
+    from specforge.algorithms.common.dflash_teacher_cache import validate_cache_contract
+    import json
+    (tmp_path / "teacher_cache_complete.json").write_text('{"count": 1}')
+    (tmp_path / "teacher_cache_contract.json").write_text(json.dumps({"teacher_sha256": "old"}))
+    with pytest.raises(ValueError, match="teacher_sha256"):
+        validate_cache_contract(tmp_path, {"teacher_sha256": "new"})
+
+
+def test_cached_teacher_collates_samples_with_different_anchor_counts():
+    from specforge.algorithms.common.dflash_family_data import (
+        build_qwen25vl_collator, normalize_qwen25vl_offline_sample,
+    )
+    model = _build_test_model()
+    items = []
+    for length in (12, 16):
+        ids, hidden, mask, positions = _prepare_dummy_batch(seq_len=length)
+        cached = model.cache_teacher_outputs(ids, hidden, mask, positions)
+        raw = {"input_ids": ids[0], "hidden_states": hidden[0],
+               "loss_mask": mask[0], "position_ids": positions[:, 0], **cached}
+        items.append(normalize_qwen25vl_offline_sample(raw, max_len=16))
+    batch = build_qwen25vl_collator()(items)
+    assert batch["cached_anchors"].shape == (2, 7)
+    assert not batch["cached_block_keep_mask"][0, 3:].any()
+    loss, _, _ = model(**batch)
+    assert torch.isfinite(loss)
+
+
+def test_real_dflash_teacher_cache_matches_online_step():
+    from transformers import Qwen3Config
+    from specforge.modeling.draft.dflash import DFlashDraftModel
+
+    config = Qwen3Config(hidden_size=16, intermediate_size=32, num_attention_heads=2,
+                         num_key_value_heads=1, num_hidden_layers=1, head_dim=8,
+                         vocab_size=100, max_position_embeddings=128,
+                         attention_dropout=0.0, layer_types=["full_attention"])
+    config.num_target_layers = 1
+    config.block_size = 4
+    config.dflash_config = {"target_layer_ids": [0], "mask_token_id": 99,
+                            "position_encoding": "qwen2_5_vl_mrope",
+                            "mrope_section": [1, 1, 2]}
+    config._attn_implementation = "eager"
+    draft = DFlashDraftModel(config)
+    model = OnlineDFlashSelfDistillModel(
+        draft_model=draft, target_lm_head=nn.Linear(16, 100, bias=False),
+        target_embed_tokens=nn.Embedding(100, 16), mask_token_id=99,
+        block_size=4, attention_backend="eager", num_anchors=4,
+        objective_chunk_blocks=2, visual_token_ids=[50], visual_selector="temporal_spatial",
+    )
+    batch = _prepare_dummy_batch(hidden_size=16)
+    torch.manual_seed(51)
+    cached = model.cache_teacher_outputs(*batch)
+    torch.manual_seed(51)
+    online, _, _ = model(*batch)
+    online.backward()
+    online_gradient = model.draft_model.fc.weight.grad.clone()
+    model.zero_grad()
+    offline, _, _ = model(*batch, **cached)
+    torch.testing.assert_close(offline, online)
+    offline.backward()
+    torch.testing.assert_close(model.draft_model.fc.weight.grad, online_gradient)
+
+
+def _distributed_cache_worker(rank, init_path, source, output):
+    import torch.distributed as dist
+    from src.train_VLM.cache_visual10_teacher import cache_split
+    dist.init_process_group("gloo", init_method=f"file://{init_path}", rank=rank, world_size=2)
+    try:
+        torch.manual_seed(7)
+        cache_split(source, output, _build_test_model(), {"identity": "distributed"},
+                    device="cpu", rank=rank, world_size=2)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_distributed_teacher_cache_shards_and_publishes_after_completion(tmp_path):
+    import json
+    import socket
+    import torch.multiprocessing as mp
+    try:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+    except OSError:
+        pytest.skip("distributed Gloo test requires local sockets")
+    source = tmp_path / "source"
+    source.mkdir()
+    for index in range(4):
+        ids, hidden, mask, positions = _prepare_dummy_batch()
+        torch.save({"input_ids": ids[0], "hidden_states": hidden[0],
+                    "loss_mask": mask[0], "position_ids": positions[:, 0]},
+                   source / f"sample_{index}.ckpt")
+    output = tmp_path / "cached"
+    mp.spawn(_distributed_cache_worker,
+             args=(str(tmp_path / "rendezvous"), str(source), str(output)),
+             nprocs=2, join=True)
+    assert json.loads((output / "teacher_cache_complete.json").read_text())["count"] == 4
+    assert len(list(output.glob("*.ckpt.teacher"))) == 4
+
+
 def test_recipe_target_ce():
     model = _build_test_model(recipe="target_ce")
     input_ids, hidden_states, loss_mask, position_ids = _prepare_dummy_batch()

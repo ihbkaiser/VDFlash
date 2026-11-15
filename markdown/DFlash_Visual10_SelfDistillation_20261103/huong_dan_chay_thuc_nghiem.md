@@ -2,6 +2,24 @@
 
 Tài liệu này cung cấp quy trình chuẩn hóa từ đầu đến cuối (End-to-End SOP) để triển khai thực nghiệm **Self-Distillation 10% Visual DFlash** trên kiến trúc **Qwen2.5-VL-3B-Instruct** sử dụng hệ thống server GPU NVIDIA B200 (hoặc cụm GPU tương đương).
 
+Script tổng trước tiên sinh target responses và cache target features, sau đó
+chạy teacher full visual một lần trên mỗi sample để cache hidden output,
+anchors và mask chọn visual positions. Training đọc cache này, chỉ chạy student
+và tính CE/KL; LM head vẫn
+được dùng để tính KL full vocabulary. Cache dùng một bộ anchors xác định cho
+mỗi sample, được tái sử dụng qua các epoch; điều này khác việc lấy anchors mới
+ở mỗi lượt trong training online. Dùng cùng tập anchors khi so sánh hai đường.
+Student vẫn đọc target-feature tensor đầy đủ và dùng mask 10% cho attention;
+pipeline này chưa compact tensor vật lý xuống 10%.
+Các cache phụ lưu trong `processed/teacher_features` dưới dạng liên kết tới
+target features và file `.teacher`, do đó cần giữ cả hai thư mục. Chạy lại sẽ
+kiểm tra hợp đồng cache và tiếp tục những sample chưa hoàn thành. Nếu đổi
+checkpoint, kiến trúc, source features hoặc các tham số trong hợp đồng, hãy
+chọn thư mục cache mới. Smoke-only mặc định dùng thư mục `processed/smoke`.
+Checkpoint và cấu hình draft được kiểm tra SHA-256; thay đổi từng feature nguồn
+được phát hiện bằng kích thước và thời gian sửa file, không phải hash nội dung.
+Không sửa feature nguồn trong khi cache hoặc training đang chạy.
+
 ---
 
 > [!TIP]
@@ -39,7 +57,7 @@ Phương pháp Self-Distillation visual-10% giải quyết triệt để nút th
 flowchart TD
     VideoPrompt["Video + Câu hỏi (Prompt)"] --> TargetM["Target Model (Qwen2.5-VL-3B) Full Visual [ĐÓNG BĂNG]"]
     TargetM --> TargetTokens["1. Target Greedy Tokens (Ground Truth)"]
-    TargetM --> HiddenStates["Target Hidden States (5 Layers: 26, 28, 30, 32, 34)"]
+    TargetM --> HiddenStates["Target Hidden States (5 Layers: 1, 9, 17, 25, 33)"]
     
     HiddenStates --> FullTeacher["Full DFlash Teacher [ĐÓNG BĂNG] (100% Visual Context)"]
     HiddenStates --> VisualSelector["Selector: Giữ 10% Visual Positions"]

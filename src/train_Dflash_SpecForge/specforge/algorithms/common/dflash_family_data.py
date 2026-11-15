@@ -130,7 +130,15 @@ def normalize_qwen25vl_offline_sample(raw, max_len: int, **_topology):
             f"truncation: input_ids={expected_length}, "
             f"position_ids={position_ids.shape[-1]}"
         )
-    return {**normalized, "position_ids": position_ids}
+    result = {**normalized, "position_ids": position_ids}
+    cached_keys = ("cached_anchors", "cached_block_keep_mask", "cached_teacher_output", "cached_visual_keep_mask")
+    if any(key in raw for key in cached_keys):
+        if not all(key in raw for key in cached_keys):
+            raise ValueError("incomplete cached teacher tensors")
+        if raw["input_ids"].numel() > max_len:
+            raise ValueError("cached teacher features cannot be truncated")
+        result.update({key: raw[key] for key in cached_keys})
+    return result
 
 
 def build_offline_reader(
@@ -238,6 +246,32 @@ def build_qwen25vl_collator():
                 [pad(item["position_ids"], 2) for item in features], dim=1
             ),
         }
+        cached_keys = ("cached_anchors", "cached_block_keep_mask", "cached_teacher_output", "cached_visual_keep_mask")
+        if any("cached_anchors" in item for item in features):
+            if not all(all(key in item for key in cached_keys) for item in features):
+                raise ValueError("cannot mix cached and uncached teacher samples")
+            max_anchors = max(int(item["cached_anchors"].shape[1]) for item in features)
+            block_sizes = {
+                int(item["cached_teacher_output"].shape[1]) // int(item["cached_anchors"].shape[1])
+                for item in features
+            }
+            if len(block_sizes) != 1:
+                raise ValueError("inconsistent cached teacher block sizes")
+            block_size = block_sizes.pop()
+            for key in cached_keys:
+                padded = []
+                for item in features:
+                    value = item[key]
+                    wanted = (max_anchors * block_size if key == "cached_teacher_output"
+                              else max_length if key == "cached_visual_keep_mask" else max_anchors)
+                    if value.shape[1] > wanted:
+                        raise ValueError("invalid cached teacher shape")
+                    shape = list(value.shape)
+                    shape[1] = wanted - value.shape[1]
+                    padding = (value.new_ones(shape) if key == "cached_visual_keep_mask"
+                               else value.new_zeros(shape))
+                    padded.append(torch.cat([value, padding], dim=1))
+                batch[key] = torch.cat(padded, dim=0)
         return batch
 
     return collate

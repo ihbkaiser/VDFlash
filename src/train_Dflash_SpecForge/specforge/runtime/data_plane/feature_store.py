@@ -473,6 +473,14 @@ class LocalFeatureStore(FeatureStore):
         self, path: str, ref: SampleRef, wanted: List[str]
     ) -> Dict[str, torch.Tensor]:
         raw = load_feature_file(path)
+        if ref.metadata.get("teacher_cache"):
+            sidecar = torch.load(path + ".teacher", map_location="cpu", weights_only=True)
+            stat = os.stat(path)
+            if sidecar.get("source_stamp") != {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}:
+                raise ValueError(f"source feature changed since teacher caching: {path}")
+            raw.update({key: sidecar[key] for key in (
+                "cached_anchors", "cached_block_keep_mask", "cached_teacher_output", "cached_visual_keep_mask"
+            )})
         out = {}
         for n in wanted:
             # feature_keys may remap a logical name -> a raw file key.

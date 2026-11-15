@@ -24,6 +24,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
+export PYTHONPATH="${REPO_ROOT}/src/train_Dflash_SpecForge${PYTHONPATH:+:${PYTHONPATH}}"
 
 # --- 1. Thiết Lập Đường Dẫn Mặc Định ---
 PYTHON_BIN="${PYTHON_BIN:-$(which python3)}"
@@ -33,12 +34,14 @@ fi
 
 DATA_ROOT="${DATA_ROOT:-${REPO_ROOT}/data/dflash-posttraining}"
 RAW_DATA_ROOT="${RAW_DATA_ROOT:-${DATA_ROOT}/raw}"
+PREPARED_DATA_ROOT_EXPLICIT="${PREPARED_DATA_ROOT+x}"
+FEATURES_DIR_EXPLICIT="${FEATURES_DIR+x}"
 PREPARED_DATA_ROOT="${PREPARED_DATA_ROOT:-${DATA_ROOT}/processed}"
 RESPONSE_MAX_NEW_TOKENS="${RESPONSE_MAX_NEW_TOKENS:-4096}"
 TARGET_RESPONSE_BATCH_SIZE="${SPECFORGE_TARGET_RESPONSE_BATCH_SIZE:-4}"
-# The current target config uses torchvision. Set this before Python imports
-# qwen-vl-utils, which caches its video backend during module import.
-export FORCE_QWENVL_VIDEO_READER="${FORCE_QWENVL_VIDEO_READER:-torchvision}"
+# Default to decord video reader for modern PyTorch / torchvision environments.
+export FORCE_QWENVL_VIDEO_READER="${FORCE_QWENVL_VIDEO_READER:-decord}"
+ATTENTION_BACKEND="${ATTENTION_BACKEND:-flex_attention}"
 CHECKPOINTS_ROOT="${CHECKPOINTS_ROOT:-${REPO_ROOT}/checkpoints}"
 MODELS_ROOT="${MODELS_ROOT:-${REPO_ROOT}/models}"
 
@@ -71,12 +74,14 @@ DRAFT_ARCH_CONFIG="${REPO_ROOT}/configs/dflash_configs/balanced.json"
 TEACHER_CKPT="${TEACHER_DIR}/qwen25vl-3b-dflash-llava68k-h32-depth3-latest/training_state.pt"
 
 # Tự động nhận diện số lượng GPU
-if command -v nvidia-smi &> /dev/null; then
-  DETECTED_GPUS=$(nvidia-smi -L 2>/dev/null | wc -l)
-else
-  DETECTED_GPUS=1
+if [[ -z "${NUM_GPUS:-}" ]]; then
+  if command -v nvidia-smi &> /dev/null; then
+    DETECTED_GPUS=$(nvidia-smi -L 2>/dev/null | wc -l || true)
+  else
+    DETECTED_GPUS=1
+  fi
+  NUM_GPUS="${DETECTED_GPUS}"
 fi
-NUM_GPUS="${NUM_GPUS:-${DETECTED_GPUS}}"
 if [[ "${NUM_GPUS}" -lt 1 ]]; then
   NUM_GPUS=1
 fi
@@ -100,6 +105,15 @@ for arg in "$@"; do
       ;;
   esac
 done
+
+# Smoke-only runs have a different manifest size and must not seed the full run.
+if [[ "${DO_FULL}" -eq 0 && -z "${PREPARED_DATA_ROOT_EXPLICIT}" ]]; then
+  PREPARED_DATA_ROOT="${PREPARED_DATA_ROOT}/smoke"
+  if [[ -z "${FEATURES_DIR_EXPLICIT}" ]]; then
+    FEATURES_DIR="${PREPARED_DATA_ROOT}/features"
+  fi
+fi
+TEACHER_FEATURES_DIR="${TEACHER_FEATURES_DIR:-${PREPARED_DATA_ROOT}/teacher_features}"
 
 # Thiết lập số mẫu xử lý: Nếu chỉ chạy smoke-only thì rút gọn để test nhanh
 if [[ "${DO_FULL}" -eq 0 ]]; then
@@ -263,16 +277,28 @@ echo ">> Kiểm định toàn vẹn dữ liệu..."
 # --- 5. Trích Xuất & Lưu Trữ Target Hidden States (5 Layers) ---
 echo ""
 echo ">> [4/5] Trích xuất Target Hidden States (5 Layers: 1, 9, 17, 25, 33)..."
-if [[ ! -d "${FEATURES_DIR}/train" ]]; then
-  "${PYTHON_BIN}" -m src.train_VLM.cache_visual10_selfdistill_features \
+if ((NUM_GPUS > 1)); then
+  CACHE_LAUNCH=("${PYTHON_BIN}" -m torch.distributed.run --standalone --nproc_per_node="${NUM_GPUS}" --module)
+else
+  CACHE_LAUNCH=("${PYTHON_BIN}" -m)
+fi
+"${CACHE_LAUNCH[@]}" src.train_VLM.cache_visual10_selfdistill_features \
     --data-dir "${PREPARED_DATA_ROOT}" \
     --target-config "${TARGET_CONFIG}" \
     --draft-config "${DRAFT_ARCH_CONFIG}" \
     --output-dir "${FEATURES_DIR}" \
     --splits train validation
-else
-  echo ">> Feature cache đã tồn tại tại: ${FEATURES_DIR}"
-fi
+
+echo ">> [4b/5] Cache anchors và full-visual teacher outputs..."
+"${CACHE_LAUNCH[@]}" src.train_VLM.cache_visual10_teacher \
+  --features-dir "${FEATURES_DIR}" \
+  --output-dir "${TEACHER_FEATURES_DIR}" \
+  --target-model "${TARGET_MODEL}" \
+  --draft-config "${DRAFT_ARCH_CONFIG}" \
+  --teacher-checkpoint "${TEACHER_CKPT}" \
+  --num-anchors 128 \
+  --attention-backend "${ATTENTION_BACKEND}" \
+  --splits train validation
 
 # --- Hàm Tạo Config YAML Tự Động ---
 generate_yaml_config() {
@@ -293,8 +319,8 @@ model:
   torch_dtype: bfloat16
 
 data:
-  hidden_states_path: ${FEATURES_DIR}/train
-  eval_hidden_states_path: ${FEATURES_DIR}/validation
+  hidden_states_path: ${TEACHER_FEATURES_DIR}/train
+  eval_hidden_states_path: ${TEACHER_FEATURES_DIR}/validation
   hidden_state_phase: phase2
   max_length: 32768
   dataloader_num_workers: 4
@@ -302,6 +328,7 @@ data:
 training:
   strategy: dflash
   dflash_self_distill: true
+  dflash_offline_teacher: true
   dflash_teacher_checkpoint_path: ${TEACHER_CKPT}
   dflash_visual_retention: 0.1
   dflash_visual_selector: temporal_spatial
@@ -315,7 +342,7 @@ training:
   learning_rate: 1.0e-5
   warmup_ratio: 0.03
   max_grad_norm: 1.0
-  attention_backend: flex_attention
+  attention_backend: ${ATTENTION_BACKEND}
   num_anchors: 128
   objective_chunk_blocks: 2
   loss_decay_gamma: 7.0
@@ -386,7 +413,7 @@ if [[ "${DO_FULL}" -eq 1 ]]; then
     "${PYTHON_BIN}" -m src.train_VLM.evaluate_visual10_selfdistill \
       --target-config "${TARGET_CONFIG}" \
       --draft-config "${DRAFT_ARCH_CONFIG}" \
-      --checkpoint "${FULL_OUTPUT_DIR}/run-latest" \
+      --checkpoint "${FULL_OUTPUT_DIR}/production-visual10-latest" \
       --manifest "${PREPARED_DATA_ROOT}/responses/test.jsonl" \
       --visual-retention 0.1 \
       --visual-selector temporal_spatial \

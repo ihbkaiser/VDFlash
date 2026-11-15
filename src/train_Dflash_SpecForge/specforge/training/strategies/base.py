@@ -528,6 +528,9 @@ class DFlashTrainStrategy(DraftTrainStrategy):
         self.validate_batch(batch)
         t = batch.tensors
         device = self._device()
+        cached = {key: t[key].to(device) for key in (
+            "cached_anchors", "cached_block_keep_mask", "cached_teacher_output", "cached_visual_keep_mask"
+        ) if key in t}
         loss, accuracy, model_metrics = self.dflash_model(
             input_ids=t["input_ids"].to(device),
             hidden_states=t["hidden_states"].to(device),
@@ -537,6 +540,7 @@ class DFlashTrainStrategy(DraftTrainStrategy):
                 if "position_ids" in t
                 else None
             ),
+            **cached,
         )
         metrics = {"accuracy": accuracy.detach()}
         if "accuracy_denom" in model_metrics:

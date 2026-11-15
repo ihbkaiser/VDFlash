@@ -26,6 +26,9 @@ data:
 training:
   strategy: dflash
   dflash_self_distill: true
+  # Set true only when both hidden_states_path entries point to completed
+  # cache_visual10_teacher output directories matching this config.
+  dflash_offline_teacher: false
   dflash_teacher_checkpoint_path: /checkpoints/phase2-dflash/run-latest
   dflash_visual_retention: 0.1
   dflash_visual_selector: temporal_spatial

@@ -326,6 +326,10 @@ class Qwen3DFlashAttention(nn.Module):
             backend = flex_attention_backend()
             if backend is not None:
                 kernel_options["BACKEND"] = backend
+            if "fwd_BLOCK_M" not in kernel_options and "BLOCK_M" not in kernel_options:
+                kernel_options["fwd_BLOCK_M"] = 64
+            if "fwd_BLOCK_N" not in kernel_options and "BLOCK_N" not in kernel_options:
+                kernel_options["fwd_BLOCK_N"] = 64
 
             attn_output = compile_friendly_flex_attention(
                 q,

@@ -138,10 +138,11 @@ def resume_contract(config, draft_model, training_model):
         "dflash_loss_type": str(training_model.loss_type),
         "dflash_dpace_alpha": float(training_model.dpace_alpha),
     }
-    if getattr(config.training, "dflash_self_distill", False):
+    if getattr(getattr(config, "training", None), "dflash_self_distill", False):
         contract.update(
             {
                 "dflash_self_distill": True,
+                "dflash_offline_teacher": bool(getattr(config.training, "dflash_offline_teacher", False)),
                 "dflash_teacher_checkpoint_path": str(
                     config.training.dflash_teacher_checkpoint_path
                 ),

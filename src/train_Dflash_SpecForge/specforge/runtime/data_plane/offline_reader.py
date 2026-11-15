@@ -33,6 +33,7 @@ to opt back into the eager pass and check a suspect dataset up front.
 from __future__ import annotations
 
 import os
+import json
 from typing import Dict, Iterator, List, Optional, Tuple
 
 from specforge.runtime.contracts import SCHEMA_VERSION, FeatureSpec, SampleRef
@@ -105,6 +106,18 @@ class OfflineManifestReader:
         self.target_model_version = target_model_version
         self.tokenizer_version = tokenizer_version
         self.feature_keys = tuple(feature_keys)
+        self.teacher_cache = False
+        if strategy == "dflash" and os.path.isdir(hidden_states_path):
+            contract = os.path.join(hidden_states_path, "teacher_cache_contract.json")
+            complete = os.path.join(hidden_states_path, "teacher_cache_complete.json")
+            if os.path.isfile(contract):
+                if not os.path.isfile(complete):
+                    raise ValueError(f"incomplete teacher cache: {hidden_states_path}")
+                with open(complete, encoding="utf-8") as reader:
+                    expected = json.load(reader)["count"]
+                if len(list_feature_files(hidden_states_path)) != expected:
+                    raise ValueError(f"teacher cache feature count mismatch: {hidden_states_path}")
+                self.teacher_cache = True
         self.ttt_length = ttt_length
         self.max_len = max_len
         self.target_repr = target_repr
@@ -132,7 +145,10 @@ class OfflineManifestReader:
             run_id=self.run_id,
             source_task_id=None,
             feature_store_uri=f"file://{path}",
-            feature_keys={k: k for k in self.feature_keys},
+            feature_keys={k: k for k in (*self.feature_keys, *(
+                ("cached_anchors", "cached_block_keep_mask", "cached_teacher_output", "cached_visual_keep_mask")
+                if self.teacher_cache else ()
+            ))},
             feature_specs=specs,
             strategy=self.strategy,
             schema_version=SCHEMA_VERSION,
@@ -147,6 +163,7 @@ class OfflineManifestReader:
                 "ttt_length": self.ttt_length,
                 "max_len": self.max_len,
                 "file_index": index,
+                "teacher_cache": self.teacher_cache,
             },
         )
 

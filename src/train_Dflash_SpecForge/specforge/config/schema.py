@@ -573,6 +573,7 @@ class TrainingConfig(StrictConfigModel):
     dpace_alpha: float = 0.5
     #: Post-Phase-2 DFlash self-distillation with a reduced visual context.
     dflash_self_distill: bool = False
+    dflash_offline_teacher: bool = False
     dflash_teacher_checkpoint_path: Optional[str] = None
     dflash_visual_retention: float = Field(default=0.1, gt=0.0, le=1.0)
     dflash_visual_selector: Literal["prefix", "temporal_spatial"] = "temporal_spatial"
@@ -634,6 +635,8 @@ class TrainingConfig(StrictConfigModel):
                 "training.dflash_teacher_checkpoint_path is required when "
                 "training.dflash_self_distill=true"
             )
+        if self.dflash_offline_teacher and not self.dflash_self_distill:
+            raise ValueError("dflash_offline_teacher requires dflash_self_distill")
         sp_size = self.sp_ulysses_size * self.sp_ring_size
         if self.attention_backend == "usp":
             if self.batch_size != 1:

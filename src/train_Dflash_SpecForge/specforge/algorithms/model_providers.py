@@ -436,8 +436,18 @@ def build_dflash_model(
 ) -> AlgorithmModelParts:
     from specforge.algorithms.common.dflash_family_model import OnlineDFlashModel
 
+    if not cfg.training.dflash_self_distill:
+        from pathlib import Path
+
+        for root in (cfg.data.hidden_states_path, cfg.data.eval_hidden_states_path):
+            if root and (Path(root) / "teacher_cache_contract.json").exists():
+                raise ValueError(
+                    "teacher cache input requires DFlash self-distillation offline mode"
+                )
+
     if cfg.training.dflash_self_distill:
         import copy
+        import torch
 
         from specforge.algorithms.common.dflash_self_distill import (
             OnlineDFlashSelfDistillModel,
@@ -448,22 +458,61 @@ def build_dflash_model(
 
         # Construct on CPU so copying the Phase-2 teacher does not temporarily
         # double the draft-model GPU allocation before FSDP shards the model.
-        teacher_config = copy.deepcopy(draft_config)
-        teacher_config._attn_implementation = cfg.training.attention_backend
-        teacher_draft_model = AutoDraftModel.from_config(
-            teacher_config,
-            torch_dtype=_torch_dtype(cfg),
-            dflash_kernels=resolve_dflash_kernels(cfg),
-        )
-        warm_start_draft_model(
-            teacher_draft_model,
-            cfg.training.dflash_teacher_checkpoint_path,
-            draft_config=draft_config,
-            strategy="dflash",
-            warm_start_mode="strict",
-            cache_dir=cfg.model.cache_dir,
-            trust_remote_code=cfg.model.trust_remote_code,
-        )
+        teacher_draft_model = None
+        if cfg.training.dflash_offline_teacher:
+            if (cfg.model.use_liger_kernel or cfg.model.draft_num_hidden_layers is not None
+                    or cfg.model.draft_block_size is not None):
+                raise ValueError(
+                    "offline teacher cache does not support draft overrides or Liger kernels"
+                )
+            if (cfg.model.embedding_key != "model.embed_tokens.weight"
+                    or cfg.model.lm_head_key != "lm_head.weight"):
+                raise ValueError(
+                    "offline teacher cache requires default target embedding and head keys"
+                )
+            from specforge.algorithms.common.dflash_teacher_cache import (
+                sha256_file, validate_cache_contract,
+            )
+            expected = {
+                "schema": 2,
+                "teacher_sha256": sha256_file(cfg.training.dflash_teacher_checkpoint_path),
+                "draft_config_sha256": sha256_file(cfg.model.draft_model_config),
+                "target_model": cfg.model.target_model_path,
+                "num_anchors": cfg.training.num_anchors,
+                "mask_token_id": _resolve_mask_token_id(cfg, draft_model, tokenizer),
+                "block_size": int(draft_model.block_size),
+                "visual_retention": cfg.training.dflash_visual_retention,
+                "visual_selector": cfg.training.dflash_visual_selector,
+                "attention_backend": cfg.training.attention_backend,
+                "dtype": "bfloat16" if _torch_dtype(cfg) == torch.bfloat16 else str(_torch_dtype(cfg)),
+            }
+            for root in (cfg.data.hidden_states_path, cfg.data.eval_hidden_states_path):
+                if root:
+                    validate_cache_contract(root, expected)
+        else:
+            from pathlib import Path
+
+            for root in (cfg.data.hidden_states_path, cfg.data.eval_hidden_states_path):
+                if root and (Path(root) / "teacher_cache_contract.json").exists():
+                    raise ValueError(
+                        "teacher cache input requires training.dflash_offline_teacher=true"
+                    )
+            teacher_config = copy.deepcopy(draft_config)
+            teacher_config._attn_implementation = cfg.training.attention_backend
+            teacher_draft_model = AutoDraftModel.from_config(
+                teacher_config,
+                torch_dtype=_torch_dtype(cfg),
+                dflash_kernels=resolve_dflash_kernels(cfg),
+            )
+            warm_start_draft_model(
+                teacher_draft_model,
+                cfg.training.dflash_teacher_checkpoint_path,
+                draft_config=draft_config,
+                strategy="dflash",
+                warm_start_mode="strict",
+                cache_dir=cfg.model.cache_dir,
+                trust_remote_code=cfg.model.trust_remote_code,
+            )
 
         config_candidates = [target_config, getattr(target_config, "text_config", None)]
         visual_token_ids = set()
@@ -483,6 +532,10 @@ def build_dflash_model(
             raise ValueError(
                 "target config does not expose Qwen2.5-VL image/video token IDs"
             )
+        if cfg.training.dflash_offline_teacher:
+            for root in (cfg.data.hidden_states_path, cfg.data.eval_hidden_states_path):
+                if root:
+                    validate_cache_contract(root, {"visual_token_ids": sorted(visual_token_ids)})
 
         return _build_dflash_family_model(
             cfg,
@@ -491,6 +544,7 @@ def build_dflash_model(
             lambda common: OnlineDFlashSelfDistillModel(
                 **common,
                 teacher_draft_model=teacher_draft_model,
+                offline_teacher=cfg.training.dflash_offline_teacher,
                 visual_token_ids=sorted(visual_token_ids),
                 visual_retention=cfg.training.dflash_visual_retention,
                 visual_selector=cfg.training.dflash_visual_selector,

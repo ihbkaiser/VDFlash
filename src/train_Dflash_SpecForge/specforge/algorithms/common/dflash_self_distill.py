@@ -189,6 +189,7 @@ class OnlineDFlashSelfDistillModel(OnlineDFlashModel):
         kd_weight: float = 0.5,
         kd_temperature: float = 1.0,
         teacher_draft_model: Optional[nn.Module] = None,
+        offline_teacher: bool = False,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -206,13 +207,13 @@ class OnlineDFlashSelfDistillModel(OnlineDFlashModel):
             raise ValueError("kd_temperature must be > 0")
         if self.loss_type != "dflash":
             raise ValueError("self-distillation currently requires loss_type='dflash'")
-        self.teacher_draft_model = (
-            teacher_draft_model
-            if teacher_draft_model is not None
-            else copy.deepcopy(self.draft_model)
-        )
-        self.teacher_draft_model.requires_grad_(False)
-        self.teacher_draft_model.eval()
+        self.offline_teacher = offline_teacher
+        self.teacher_draft_model = None if offline_teacher else (
+            teacher_draft_model if teacher_draft_model is not None
+            else copy.deepcopy(self.draft_model))
+        if self.teacher_draft_model is not None:
+            self.teacher_draft_model.requires_grad_(False)
+            self.teacher_draft_model.eval()
         self.lm_head.requires_grad_(False)
         self.embed_tokens.requires_grad_(False)
         self.visual_token_ids = tuple(sorted({int(token_id) for token_id in visual_token_ids}))
@@ -224,7 +225,8 @@ class OnlineDFlashSelfDistillModel(OnlineDFlashModel):
 
     def train(self, mode: bool = True):
         super().train(mode)
-        self.teacher_draft_model.eval()
+        if self.teacher_draft_model is not None:
+            self.teacher_draft_model.eval()
         self.lm_head.eval()
         self.embed_tokens.eval()
         return self
@@ -327,33 +329,91 @@ class OnlineDFlashSelfDistillModel(OnlineDFlashModel):
             zeros,
         )
 
+    @torch.no_grad()
+    def cache_teacher_outputs(
+        self, input_ids, hidden_states, loss_mask, position_ids=None
+    ):
+        """Capture teacher outputs and their matching sampled anchor layout."""
+        if self.teacher_draft_model is None:
+            raise ValueError("teacher model is required to generate a teacher cache")
+        anchors, keep = self._sample_anchor_positions(
+            input_ids.shape[1], loss_mask, input_ids.device
+        )
+        _, _, output = self._forward_draft_blocks(
+            input_ids=input_ids, hidden_states=hidden_states, loss_mask=loss_mask,
+            position_ids=position_ids, anchor_positions=anchors,
+            block_keep_mask=keep, draft_model=self.teacher_draft_model,
+        )
+        return {"cached_anchors": anchors, "cached_block_keep_mask": keep,
+                "cached_teacher_output": output,
+                "cached_visual_keep_mask": build_visual_context_keep_mask(
+                    input_ids, position_ids, visual_token_ids=self.visual_token_ids,
+                    retention=self.visual_retention, selector=self.visual_selector)}
+
     def forward(
         self,
         input_ids: torch.Tensor,
         hidden_states: torch.Tensor,
         loss_mask: torch.Tensor,
         position_ids: Optional[torch.Tensor] = None,
+        cached_anchors: Optional[torch.Tensor] = None,
+        cached_block_keep_mask: Optional[torch.Tensor] = None,
+        cached_teacher_output: Optional[torch.Tensor] = None,
+        cached_visual_keep_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, object]]:
         if self.attention_backend == "flex_attention" and not self._flex_available():
             raise ValueError("flex_attention is not available on this device; use sdpa/eager.")
         batch_size, seq_len = input_ids.shape
         device = input_ids.device
-        anchors, block_keep_mask = self._sample_anchor_positions(
-            seq_len, loss_mask, device
-        )
-        student_context_mask = build_visual_context_keep_mask(
-            input_ids,
-            position_ids,
-            visual_token_ids=self.visual_token_ids,
-            retention=self.visual_retention,
-            selector=self.visual_selector,
-        )
+        cached_values = (cached_anchors, cached_block_keep_mask, cached_teacher_output)
+        if self.offline_teacher and any(value is None for value in cached_values):
+            raise ValueError("offline teacher mode requires cached teacher tensors")
+        if self.offline_teacher and cached_visual_keep_mask is None:
+            raise ValueError("offline teacher mode requires cached visual mask")
+        if any(value is not None for value in cached_values):
+            if any(value is None for value in cached_values):
+                raise ValueError("cached teacher output requires anchors and block mask")
+            anchors, block_keep_mask = cached_anchors, cached_block_keep_mask.bool()
+            if anchors.ndim != 2 or anchors.shape != block_keep_mask.shape or anchors.shape[0] != batch_size:
+                raise ValueError("invalid cached anchor layout")
+            if cached_teacher_output.shape[:2] != (batch_size, anchors.shape[1] * self.block_size):
+                raise ValueError("cached teacher output does not match anchors")
+            if torch.any(anchors < 0) or torch.any(anchors >= seq_len - 1):
+                raise ValueError("cached anchor outside sequence")
+            supervised_anchors = (loss_mask.gather(1, anchors) > 0.5) & (
+                loss_mask.gather(1, anchors + 1) > 0.5
+            )
+            if torch.any(block_keep_mask & ~supervised_anchors):
+                raise ValueError("cached anchors must be supervised")
+        else:
+            anchors, block_keep_mask = self._sample_anchor_positions(seq_len, loss_mask, device)
+        if cached_visual_keep_mask is None:
+            student_context_mask = build_visual_context_keep_mask(
+                input_ids, position_ids, visual_token_ids=self.visual_token_ids,
+                retention=self.visual_retention, selector=self.visual_selector,
+            )
+        else:
+            if cached_visual_keep_mask.shape != input_ids.shape:
+                raise ValueError("cached visual mask must match input shape")
+            student_context_mask = cached_visual_keep_mask.bool()
+            visual = torch.zeros_like(input_ids, dtype=torch.bool)
+            for token_id in self.visual_token_ids:
+                visual |= input_ids == token_id
+            if torch.any(~visual & ~student_context_mask):
+                raise ValueError("cached visual mask must retain all text positions")
+            visual_counts = visual.sum(dim=1)
+            expected = torch.tensor(
+                [math.ceil(self.visual_retention * int(count)) for count in visual_counts.tolist()],
+                device=device, dtype=torch.long,
+            )
+            if torch.any((visual & student_context_mask).sum(dim=1) != expected):
+                raise ValueError("cached visual mask has incorrect retention")
 
         # Both branches consume the same clean sequence, target features,
         # anchors, mask tokens, and draft positions. Only the student context
         # keys at dropped visual locations are hidden.
-        teacher_output = None
-        if self.recipe != "target_ce":
+        teacher_output = cached_teacher_output
+        if self.recipe != "target_ce" and teacher_output is None:
             with torch.no_grad():
                 _, _, teacher_output = self._forward_draft_blocks(
                     input_ids=input_ids,
