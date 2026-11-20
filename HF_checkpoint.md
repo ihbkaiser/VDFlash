@@ -64,6 +64,21 @@ Tổng hợp các repository và checkpoint trên Hugging Face phục vụ các 
     --local-dir artifacts/ihbkaiser_qwen25vl-3b-msd-checkpoints/
   ```
 
+### 1.4. DFlash Self-Distillation (10% Visual)
+
+* **Repository:** [`ihbkaiser/qwen25vl-3b-msd-checkpoints`](https://huggingface.co/datasets/ihbkaiser/qwen25vl-3b-msd-checkpoints)
+* **File archive:** [`visual10-1593-b200-batch4-accumfix-latest.zip`](https://huggingface.co/datasets/ihbkaiser/qwen25vl-3b-msd-checkpoints/blob/main/visual10-1593-b200-batch4-accumfix-latest.zip)
+* **Loại repo (`repo_type`):** `dataset`
+* **Mô hình nền:** `Qwen/Qwen2.5-VL-3B-Instruct`
+* **Mô tả:** Checkpoint cho ý tưởng **Self-Distillation (10% visual)** (`visual10-1593-b200-batch4-accumfix-latest`).
+* **Lệnh tải mẫu:**
+  ```bash
+  hf download ihbkaiser/qwen25vl-3b-msd-checkpoints \
+    visual10-1593-b200-batch4-accumfix-latest.zip \
+    --repo-type dataset \
+    --local-dir artifacts/ihbkaiser_qwen25vl-3b-msd-checkpoints/
+  ```
+
 ---
 
 ## 2. DSpark 3-Layer Checkpoints

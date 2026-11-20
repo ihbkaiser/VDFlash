@@ -417,6 +417,9 @@ def _decode_prompt(
     distribution_sink=None,
     distribution_fixed_schedule: Mapping[int, Mapping[str, int]] | None = None,
     distribution_schedule_sink=None,
+    retention_replay_sink=None,
+    retention_replay_metadata: Mapping[str, Any] | None = None,
+    visual_positions: Sequence[int] | None = None,
     context_feature_transform=None,
     context_feature_sink=None,
 ) -> dict[str, Any]:
@@ -476,6 +479,9 @@ def _decode_prompt(
             distribution_sink=distribution_sink,
             distribution_fixed_schedule=distribution_fixed_schedule,
             distribution_schedule_sink=distribution_schedule_sink,
+            retention_replay_sink=retention_replay_sink,
+            retention_replay_metadata=retention_replay_metadata,
+            adaptive_visual_positions=visual_positions,
             context_feature_transform=context_feature_transform,
             context_feature_sink=context_feature_sink,
         )

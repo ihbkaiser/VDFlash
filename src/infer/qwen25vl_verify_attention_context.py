@@ -21,11 +21,17 @@ from src.infer.qwen25vl_dflash_compare import (
     _resolve_dtype,
     _sha256_tokens,
     _target_greedy,
+    _visual_token_mask,
     load_manifest_sample,
     prepare_video_prompt,
     resolve_dataset_format,
     resolve_video_path,
     score_caption,
+)
+from src.infer.adaptive_visual_retention import (
+    RETENTION_LEVELS,
+    AdaptiveVisualRetentionClassifier,
+    load_router_checkpoint,
 )
 from src.infer.verify_attention_selectors import ATTENTION_METHODS
 from src.workspace import workspace_path
@@ -98,6 +104,7 @@ def _sample_result(
     draft: Any,
     device: torch.device,
     dtype: torch.dtype,
+    adaptive_router: AdaptiveVisualRetentionClassifier | None = None,
 ) -> dict[str, Any]:
     record = load_manifest_sample(args.manifest, sample_index)
     dataset_format = resolve_dataset_format(record, args.dataset_format)
@@ -125,12 +132,27 @@ def _sample_result(
     target_tokens = target_ids[0, prompt_length:].detach().cpu().tolist()
     target_text = _decode_text(processor, target_ids[0, prompt_length:])
     reference = str(record.get("answer") or record.get("reference") or "")
-    order = _arm_order(sample_slot)
+    static_retention_sweep = bool(getattr(args, "static_retention_sweep", False))
+    if adaptive_router is not None and static_retention_sweep:
+        raise ValueError("adaptive router and static retention sweep cannot be combined")
+    order = ["adaptive"] if adaptive_router is not None else (
+        [f"retention_{value:g}" for value in RETENTION_LEVELS]
+        if static_retention_sweep
+        else _arm_order(sample_slot)
+    )
+    visual_positions = torch.nonzero(
+        _visual_token_mask(prompt.inputs["input_ids"], target), as_tuple=False
+    ).flatten()
     arm_rows: dict[str, dict[str, Any]] = {}
     arm_tokens: dict[str, list[int]] = {}
 
     for arm in order:
-        selector = None if arm == "dense" else arm
+        is_static_retention = arm.startswith("retention_")
+        is_adaptive = arm == "adaptive"
+        selector = None if arm in {"dense", "adaptive"} or is_static_retention else arm
+        static_retention = (
+            float(arm.removeprefix("retention_")) if is_static_retention else None
+        )
         decoder = InstrumentedDFlashDecoder(
             target,
             draft,
@@ -149,6 +171,13 @@ def _sample_result(
                 target_kwargs=prompt.target_kwargs,
                 max_new_tokens=args.max_new_tokens,
                 stop_token_ids=_eos_token_ids(processor, target),
+                static_visual_retention=static_retention,
+                adaptive_visual_positions=(
+                    visual_positions
+                    if static_retention is not None or is_adaptive
+                    else None
+                ),
+                adaptive_visual_router=adaptive_router if is_adaptive else None,
             )
             output_tokens = speculative.output_ids[
                 0, prompt_length:
@@ -191,6 +220,7 @@ def _sample_result(
                 "peak_memory_bytes": metrics["peak_memory_bytes"],
                 "rounds": [
                     {
+                        "answer_position_start": item["answer_position_start"],
                         "matched_proposals": item["matched_proposals"],
                         "effective_emitted_tokens": item[
                             "effective_emitted_tokens"
@@ -198,6 +228,8 @@ def _sample_result(
                         "is_partial_block": item["is_partial_block"],
                         "is_terminal": item["is_terminal"],
                         "context_selection": item["context_selection"],
+                        "draft_s": item["draft_s"],
+                        "selection_s": item["selection_s"],
                     }
                     for item in rounds
                 ],
@@ -250,6 +282,11 @@ def _sample_result(
             "num_frames": args.num_frames,
             "frame_counts": list(prompt.frame_counts),
             "video_grid_thw": [list(row) for row in prompt.video_grid_thw],
+            "actual_visual_tokens": int(visual_positions.numel()),
+            "visual_token_bucket": int(
+                getattr(args, "visual_token_bucket", None)
+                or visual_positions.numel()
+            ),
         },
         "arm_order": order,
         "arms": arm_rows,
@@ -277,6 +314,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--video-min-pixels", type=int, default=50176)
     parser.add_argument("--video-max-pixels", type=int, default=50176)
     parser.add_argument("--video-reader", default="decord")
+    parser.add_argument(
+        "--static-retention-sweep",
+        action="store_true",
+        help="run five fixed visual-retention arms for per-level cost profiling",
+    )
+    parser.add_argument(
+        "--adaptive-router-checkpoint",
+        type=Path,
+        default=None,
+        help="run one adaptive-retention decode with a trained router checkpoint",
+    )
+    parser.add_argument(
+        "--visual-token-bucket",
+        type=int,
+        default=None,
+        help="cost-profile bucket label for this run (for example 25000)",
+    )
     parser.add_argument("--resume", action="store_true")
     return parser
 
@@ -286,6 +340,12 @@ def run_experiment(args: argparse.Namespace) -> dict[str, Any]:
     args.video_root = Path(args.video_root).expanduser().resolve(strict=True)
     args.checkpoint = Path(args.checkpoint).expanduser().resolve(strict=True)
     args.draft_config = Path(args.draft_config).expanduser().resolve(strict=True)
+    if args.adaptive_router_checkpoint is not None:
+        args.adaptive_router_checkpoint = Path(
+            args.adaptive_router_checkpoint
+        ).expanduser().resolve(strict=True)
+    if args.adaptive_router_checkpoint is not None and args.static_retention_sweep:
+        raise ValueError("adaptive router and static retention sweep cannot be combined")
     output_path = Path(args.output).expanduser().resolve()
     device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
@@ -305,14 +365,44 @@ def run_experiment(args: argparse.Namespace) -> dict[str, Any]:
         if args.manifest.is_relative_to(Path.cwd())
         else args.manifest.name,
         "sample_indices": [int(value) for value in args.sample_indices],
-        "methods": ["dense", *ATTENTION_METHODS],
+        "methods": (
+            ["adaptive"]
+            if args.adaptive_router_checkpoint is not None
+            else (
+                [f"retention_{value:g}" for value in RETENTION_LEVELS]
+                if bool(getattr(args, "static_retention_sweep", False))
+                else ["dense", *ATTENTION_METHODS]
+            )
+        ),
+        "adaptive_visual_retention": {
+            "enabled": args.adaptive_router_checkpoint is not None,
+            "checkpoint": (
+                str(args.adaptive_router_checkpoint)
+                if args.adaptive_router_checkpoint is not None
+                else None
+            ),
+            "checkpoint_sha256": (
+                _sha256_file(args.adaptive_router_checkpoint)
+                if args.adaptive_router_checkpoint is not None
+                else None
+            ),
+            "metadata": None,
+        },
         "context_budget": int(args.context_budget),
         "max_new_tokens": int(args.max_new_tokens),
         "num_frames": int(args.num_frames),
         "target_attention_backend": args.target_attention,
         "order_seed": ORDER_SEED,
         "selector_layers_zero_based": {"M0": 18, "M1": 18, "M2": 18, "M3": 18, "M5": 35},
-        "selection_policy": "dense first draft call; verifier-selected context applies starting next round",
+        "selection_policy": (
+            "classifier argmax applied before every draft block"
+            if args.adaptive_router_checkpoint is not None
+            else (
+                "fixed retention level applied at every draft block"
+                if bool(getattr(args, "static_retention_sweep", False))
+                else "dense first draft call; verifier-selected context applies starting next round"
+            )
+        ),
         "timing_scope": "each decode includes target prefill, draft, verify, and selector work; shared video preprocessing and model load excluded",
         "samples": [],
     }
@@ -327,9 +417,16 @@ def run_experiment(args: argparse.Namespace) -> dict[str, Any]:
             "max_new_tokens",
             "num_frames",
             "target_attention_backend",
+            "methods",
         )
         if any(prior.get(key) != report.get(key) for key in invariant_keys):
             raise ValueError("existing report protocol does not match this resumed run")
+        prior_router = prior.get("adaptive_visual_retention", {})
+        if any(
+            prior_router.get(key) != report["adaptive_visual_retention"][key]
+            for key in ("checkpoint", "checkpoint_sha256")
+        ):
+            raise ValueError("existing report uses a different adaptive router checkpoint")
         completed = {
             int(row["sample_index"]): row for row in prior.get("samples", [])
         }
@@ -346,6 +443,22 @@ def run_experiment(args: argparse.Namespace) -> dict[str, Any]:
         device=device,
         dtype=dtype,
     )
+    adaptive_router = None
+    if args.adaptive_router_checkpoint is not None:
+        adaptive_router, router_metadata = load_router_checkpoint(
+            args.adaptive_router_checkpoint,
+            expected_feature_size=int(draft.fc.in_features),
+            map_location="cpu",
+        )
+        expected_config_hash = (router_metadata.get("model_provenance") or {}).get(
+            "draft_config_sha256"
+        )
+        if expected_config_hash and expected_config_hash != _sha256_file(args.draft_config):
+            raise ValueError(
+                "router was trained for a different DFlash config than --draft-config"
+            )
+        adaptive_router.to(device=device, dtype=torch.float32).eval()
+        report["adaptive_visual_retention"]["metadata"] = router_metadata
     report["model_load_s"] = {
         "target": float(target_load_s),
         "draft": float(draft_load_s),
@@ -365,6 +478,7 @@ def run_experiment(args: argparse.Namespace) -> dict[str, Any]:
             draft=draft,
             device=device,
             dtype=dtype,
+            adaptive_router=adaptive_router,
         )
         completed[sample_index] = row
         report["samples"] = [completed[index] for index in sorted(completed)]

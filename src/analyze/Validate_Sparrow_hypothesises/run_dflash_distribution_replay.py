@@ -81,6 +81,9 @@ def _source_fingerprints(repo_root: Path) -> dict[str, str]:
         "src/analyze/Validate_Sparrow_hypothesises/dflash_distribution_metrics.py",
         "src/analyze/Validate_Sparrow_hypothesises/run_dflash_distribution_replay.py",
         "src/analyze/Validate_Sparrow_hypothesises/run_dflash_experiments.py",
+        "src/analyze/Validate_Sparrow_hypothesises/summarize_dflash_visual_retention_costs.py",
+        "src/analyze/Validate_Sparrow_hypothesises/train_dflash_visual_retention_router.py",
+        "src/infer/adaptive_visual_retention.py",
         "src/infer/qwen25vl_dflash_compare.py",
         "src/train_Dflash_SpecForge/specforge/modeling/draft/dflash.py",
     )
@@ -163,6 +166,10 @@ def _pair_file(output_dir: Path, sample_id: str, target: int) -> Path:
     return output_dir / "pairs" / f"{sample_key}.v{target}.jsonl.gz"
 
 
+def _retention_pair_file(pair_path: Path) -> Path:
+    return pair_path.with_suffix("").with_suffix(".adaptive.pt")
+
+
 def _pair_distribution(
     *,
     args: argparse.Namespace,
@@ -204,6 +211,11 @@ def _pair_distribution(
         status = _read_pair_status(pair_path)
         if status is None or status.get("status") != "ok":
             raise ValueError(f"existing pair artifact is incomplete or invalid: {pair_path}")
+        if args.adaptive_retention and not _retention_pair_file(pair_path).is_file():
+            raise ValueError(
+                "existing distribution pair has no adaptive-retention records; "
+                "use a fresh output directory for adaptive replay"
+            )
         return {"pair_id": status["pair_id"], "status": "skipped", "positions": status["position_count"]}
 
     temporary_path = pair_path.with_suffix(pair_path.suffix + ".partial")
@@ -261,6 +273,40 @@ def _pair_distribution(
     }
 
     position_count = 0
+    retention_records: list[dict[str, Any]] = []
+
+    def collect_retention(
+        target_features: torch.Tensor,
+        side_features: torch.Tensor,
+        block_metadata: dict[str, Any],
+    ) -> None:
+        retention_records.append(
+            {
+                "target_features": target_features,
+                "side_features": side_features,
+                "sample_id": str(record["sample_id"]),
+                "video_id": str(
+                    record.get("video_id")
+                    or record.get("video_name")
+                    or record["sample_id"]
+                ),
+                "pair_id": pair_id,
+                "visual_token_bucket": int(target_visual_tokens),
+                "actual_visual_tokens": int(len(visual_positions)),
+                "target_greedy_ids_sha256": _sha256_tokens(target_ids),
+                "run_id": str(args.run_id),
+                "checkpoint_inventory_sha256": checkpoint_fingerprint.get(
+                    "inventory_sha256"
+                ),
+                "target_model_inventory_sha256": target_fingerprint.get(
+                    "inventory_sha256"
+                ),
+                "draft_config_sha256": _sha256(args.draft_config),
+                "target_model_revision": str(args.target_model_revision or ""),
+                **block_metadata,
+            }
+        )
+
     with gzip.open(temporary_path, "wt", encoding="utf-8", compresslevel=1) as handle:
         _append_jsonl(handle, pair_meta)
 
@@ -312,6 +358,33 @@ def _pair_distribution(
             target_timing=target_timing,
             distribution_cut_keep_mask=keep_mask,
             distribution_sink=collect_pair,
+            retention_replay_sink=(collect_retention if args.adaptive_retention else None),
+            retention_replay_metadata=(
+                {
+                    "sample_id": str(record["sample_id"]),
+                    "video_id": str(
+                        record.get("video_id")
+                        or record.get("video_name")
+                        or record["sample_id"]
+                    ),
+                    "visual_token_bucket": int(target_visual_tokens),
+                    "actual_visual_tokens": int(len(visual_positions)),
+                    "pair_id": pair_id,
+                    "target_greedy_ids_sha256": _sha256_tokens(target_ids),
+                    "run_id": str(args.run_id),
+                    "checkpoint_inventory_sha256": checkpoint_fingerprint.get(
+                        "inventory_sha256"
+                    ),
+                    "target_model_inventory_sha256": target_fingerprint.get(
+                        "inventory_sha256"
+                    ),
+                    "draft_config_sha256": _sha256(args.draft_config),
+                    "target_model_revision": str(args.target_model_revision or ""),
+                }
+                if args.adaptive_retention
+                else None
+            ),
+            visual_positions=(visual_positions if args.adaptive_retention else None),
         )
         full_matches_target = result["speculative_output_ids"] == target_ids
         status = "ok" if full_matches_target and position_count > 0 else "mismatch"
@@ -338,12 +411,33 @@ def _pair_distribution(
             f"full_matches_target={full_matches_target}, positions={position_count}; "
             f"partial artifact: {temporary_path}"
         )
+    retention_path = None
+    if args.adaptive_retention:
+        retention_path = _retention_pair_file(pair_path)
+        retention_temporary = retention_path.with_name(
+            retention_path.name + f".{os.getpid()}.partial"
+        )
+        torch.save(
+            {
+                "format_version": 1,
+                "retention_levels": [0.0, 0.1, 0.25, 0.5, 1.0],
+                "records": retention_records,
+            },
+            retention_temporary,
+        )
+        os.replace(retention_temporary, retention_path)
     os.replace(temporary_path, pair_path)
     del target_ids_tensor, prompt, target_timing
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
-    return {"pair_id": pair_id, "status": "ok", "positions": position_count}
+    return {
+        "pair_id": pair_id,
+        "status": "ok",
+        "positions": position_count,
+        "adaptive_records": len(retention_records),
+        "adaptive_artifact": str(retention_path) if retention_path is not None else None,
+    }
 
 
 def _load_config(path: Path) -> argparse.Namespace:
@@ -421,6 +515,7 @@ def _load_config(path: Path) -> argparse.Namespace:
         target_attention=str(payload.get("target_attention", "eager")),
         draft_attention=str(payload.get("draft_attention", "eager")),
         video_reader=str(payload.get("video_reader", "decord")),
+        adaptive_retention=bool(payload.get("adaptive_retention", False)),
     )
 
 
@@ -483,6 +578,10 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
         "sample_limit": args.sample_limit,
         "budgets": args.budgets,
         "conditions": ["full", "cut"],
+        "adaptive_retention": bool(args.adaptive_retention),
+        "adaptive_retention_levels": [0.0, 0.1, 0.25, 0.5, 1.0]
+        if args.adaptive_retention
+        else None,
         "target_model": args.target_model,
         "target_model_revision": args.target_model_revision or None,
         "checkpoint_sha256": _sha256(args.checkpoint),
@@ -560,6 +659,11 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
                 status = _read_pair_status(pair_path)
                 if status is None or status.get("status") != "ok":
                     raise ValueError(f"existing pair artifact is incomplete or invalid: {pair_path}")
+                if args.adaptive_retention and not _retention_pair_file(pair_path).is_file():
+                    raise ValueError(
+                        "existing distribution pair has no adaptive-retention records; "
+                        "use a fresh output directory for adaptive replay"
+                    )
                 skipped += 1
                 continue
             print(

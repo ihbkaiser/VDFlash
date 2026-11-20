@@ -30,6 +30,15 @@ from src.infer.verify_attention_selectors import (
     reduce_attention_scores,
     select_top_context_indices,
 )
+from src.infer.adaptive_visual_retention import (
+    RETENTION_LEVELS,
+    AdaptiveVisualRetentionClassifier,
+    build_router_side_features,
+    load_router_checkpoint,
+    predict_retention_class,
+    resolve_router_state,
+    select_visual_context_indices,
+)
 from src.workspace import resolve_workspace_path, workspace_path
 
 
@@ -788,6 +797,12 @@ class InstrumentedDFlashDecoder:
         context_feature_transform: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
         | None = None,
         context_feature_sink: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
+        adaptive_visual_router: AdaptiveVisualRetentionClassifier | None = None,
+        adaptive_visual_positions: torch.Tensor | Sequence[int] | None = None,
+        static_visual_retention: float | None = None,
+        retention_replay_sink: Callable[[torch.Tensor, torch.Tensor, dict[str, Any]], None]
+        | None = None,
+        retention_replay_metadata: Mapping[str, Any] | None = None,
     ) -> SpeculativeDecodeResult:
         if input_ids.ndim != 2 or input_ids.shape[0] != 1:
             raise ValueError("DFlash inference currently supports batch size one")
@@ -795,6 +810,28 @@ class InstrumentedDFlashDecoder:
             raise ValueError("max_new_tokens must be non-negative")
         if distribution_max_rounds is not None and distribution_max_rounds <= 0:
             raise ValueError("distribution_max_rounds must be positive")
+        if adaptive_visual_router is not None and self.attention_selector is not None:
+            raise ValueError(
+                "adaptive visual retention and verify-attention selection cannot be combined"
+            )
+        if static_visual_retention is not None and self.attention_selector is not None:
+            raise ValueError(
+                "static visual retention and verify-attention selection cannot be combined"
+            )
+        if static_visual_retention is not None and float(static_visual_retention) not in RETENTION_LEVELS:
+            raise ValueError(f"static_visual_retention must be one of {RETENTION_LEVELS}")
+        if retention_replay_sink is not None and adaptive_visual_router is not None:
+            raise ValueError("retention replay collection cannot run with adaptive routing")
+        if retention_replay_sink is not None and distribution_target_ids is None:
+            raise ValueError(
+                "retention replay requires a fixed target greedy token trajectory"
+            )
+        if (
+            adaptive_visual_router is not None
+            or static_visual_retention is not None
+            or retention_replay_sink is not None
+        ) and adaptive_visual_positions is None:
+            raise ValueError("adaptive routing/replay requires original prompt visual positions")
 
         input_ids = input_ids.to(device=self.device, dtype=torch.long)
         prompt_length = int(input_ids.shape[1])
@@ -878,6 +915,33 @@ class InstrumentedDFlashDecoder:
         draft_cache = None if cut_context else _new_cache()
         stop_ids = _as_stop_set(stop_token_ids)
         target_kwargs = _move_tensor_kwargs(dict(target_kwargs or {}), self.device)
+        adaptive_visual_tensor: torch.Tensor | None = None
+        if (
+            adaptive_visual_router is not None
+            or static_visual_retention is not None
+            or retention_replay_sink is not None
+        ):
+            adaptive_visual_tensor = torch.as_tensor(
+                adaptive_visual_positions,
+                dtype=torch.long,
+            ).detach().cpu()
+            if adaptive_visual_tensor.ndim != 1:
+                raise ValueError("adaptive_visual_positions must be one-dimensional")
+            if torch.unique(adaptive_visual_tensor).numel() != adaptive_visual_tensor.numel():
+                raise ValueError("adaptive_visual_positions must be unique")
+            if not adaptive_visual_tensor.numel():
+                raise ValueError("adaptive visual routing/replay requires visual tokens")
+            if (
+                int(adaptive_visual_tensor.min()) < 0
+                or int(adaptive_visual_tensor.max()) >= prompt_length
+            ):
+                raise ValueError("adaptive_visual_positions are outside the original prompt")
+        if (adaptive_visual_router is not None or static_visual_retention is not None) and cut_context:
+            raise ValueError("adaptive visual routing expects the full target context cache")
+        if retention_replay_sink is not None and prefill_target_context_keep_mask is not None:
+            raise ValueError("retention replay must start from the full target context")
+        if adaptive_visual_router is not None:
+            adaptive_visual_router.to(device=self.draft_device, dtype=torch.float32).eval()
 
         def process_context_features(
             hidden: torch.Tensor,
@@ -987,6 +1051,10 @@ class InstrumentedDFlashDecoder:
         paired_cut_prompt_hidden = None
         paired_cut_prompt_positions = None
         paired_cut_generated_hidden: list[torch.Tensor] = []
+        retention_replay_hidden_history = (
+            target_hidden if retention_replay_sink is not None else None
+        )
+        retention_prefix_history = [-1, -1, -1]
         if distribution_capture:
             assert distribution_cut_keep_mask is not None
             paired_cut_prompt_hidden = target_hidden[
@@ -1042,7 +1110,11 @@ class InstrumentedDFlashDecoder:
             getattr(layer, "self_attn", None)
             for layer in getattr(self.draft, "layers", ())
         ]
-        if self.attention_selector is not None:
+        if (
+            self.attention_selector is not None
+            or adaptive_visual_router is not None
+            or static_visual_retention is not None
+        ):
             for attention in draft_attention_modules:
                 if attention is not None:
                     attention.context_keep_indices = None
@@ -1089,6 +1161,104 @@ class InstrumentedDFlashDecoder:
                 if not cut_context
                 else int(target_hidden.shape[1])
             )
+            adaptive_route: dict[str, Any] | None = None
+            adaptive_router_s = 0.0
+            block_selection_s = 0.0
+            selected_for_draft = active_context_indices
+            if adaptive_visual_router is not None:
+                assert adaptive_visual_tensor is not None
+                router_started = _now(self.draft_device)
+                router_state = resolve_router_state(
+                    target_hidden,
+                    is_prompt_prefill=not rounds,
+                    visual_positions=adaptive_visual_tensor,
+                )
+                side_features = build_router_side_features(
+                    visual_token_count=int(adaptive_visual_tensor.numel()),
+                    answer_position=start - prompt_length,
+                    recent_prefix_lengths=retention_prefix_history,
+                    block_size=block_size,
+                    device=self.draft_device,
+                    dtype=torch.float32,
+                )
+                retention_class, confidence, probabilities = predict_retention_class(
+                    adaptive_visual_router,
+                    router_state.to(device=self.draft_device, dtype=torch.float32),
+                    side_features,
+                )
+                retention = RETENTION_LEVELS[retention_class]
+                selected_for_draft = select_visual_context_indices(
+                    context_length=draft_context_length,
+                    visual_positions=adaptive_visual_tensor,
+                    position_ids=all_positions[..., :draft_context_length],
+                    retention=retention,
+                ).to(device=self.draft_device)
+                adaptive_router_s = _now(self.draft_device) - router_started
+                selection_s += adaptive_router_s
+                block_selection_s += adaptive_router_s
+                adaptive_route = {
+                    "method": "adaptive_visual_retention",
+                    "retention_class": int(retention_class),
+                    "retention_fraction": float(retention),
+                    "visual_tokens_available": int(adaptive_visual_tensor.numel()),
+                    "visual_tokens_retained": int(
+                        math.ceil(retention * int(adaptive_visual_tensor.numel()))
+                    ),
+                    "router_confidence": float(confidence),
+                    "router_probabilities": probabilities.detach().cpu().tolist(),
+                    "router_s": float(adaptive_router_s),
+                }
+            elif static_visual_retention is not None:
+                assert adaptive_visual_tensor is not None
+                selection_started = _now(self.draft_device)
+                selected_for_draft = select_visual_context_indices(
+                    context_length=draft_context_length,
+                    visual_positions=adaptive_visual_tensor,
+                    position_ids=all_positions[..., :draft_context_length],
+                    retention=float(static_visual_retention),
+                ).to(device=self.draft_device)
+                static_selection_s = _now(self.draft_device) - selection_started
+                selection_s += static_selection_s
+                block_selection_s += static_selection_s
+                retention_class = RETENTION_LEVELS.index(float(static_visual_retention))
+                adaptive_route = {
+                    "method": "static_visual_retention",
+                    "retention_class": int(retention_class),
+                    "retention_fraction": float(static_visual_retention),
+                    "visual_tokens_available": int(adaptive_visual_tensor.numel()),
+                    "visual_tokens_retained": int(
+                        math.ceil(
+                            float(static_visual_retention)
+                            * int(adaptive_visual_tensor.numel())
+                        )
+                    ),
+                    "router_confidence": None,
+                    "router_probabilities": None,
+                    "router_s": 0.0,
+                }
+            retention_replay_feature: torch.Tensor | None = None
+            retention_replay_side: torch.Tensor | None = None
+            if retention_replay_sink is not None:
+                assert adaptive_visual_tensor is not None
+                assert retention_replay_hidden_history is not None
+                if retention_replay_hidden_history.shape[1] != draft_context_length:
+                    raise RuntimeError(
+                        "retention replay hidden history does not align with the DFlash context: "
+                        f"history={retention_replay_hidden_history.shape[1]}, "
+                        f"context={draft_context_length}"
+                    )
+                retention_replay_feature = resolve_router_state(
+                    retention_replay_hidden_history,
+                    is_prompt_prefill=not rounds,
+                    visual_positions=adaptive_visual_tensor,
+                )
+                retention_replay_side = build_router_side_features(
+                    visual_token_count=int(adaptive_visual_tensor.numel()),
+                    answer_position=start - prompt_length,
+                    recent_prefix_lengths=retention_prefix_history,
+                    block_size=block_size,
+                    dtype=torch.float32,
+                )
             answer_position_start = start - prompt_length
             query_token_ids = block_output_ids[0].detach().cpu().tolist()
             query_key_entries = [
@@ -1137,8 +1307,11 @@ class InstrumentedDFlashDecoder:
                 for attention in draft_attention_modules:
                     if attention is not None:
                         attention._dflash_capture_metadata = attention_metadata
-            selected_for_draft = active_context_indices
-            if self.attention_selector is not None:
+            if (
+                self.attention_selector is not None
+                or adaptive_visual_router is not None
+                or static_visual_retention is not None
+            ):
                 for attention in draft_attention_modules:
                     if attention is not None:
                         attention.context_keep_indices = selected_for_draft
@@ -1152,7 +1325,11 @@ class InstrumentedDFlashDecoder:
                     is_causal=False,
                 )
             finally:
-                if self.attention_selector is not None:
+                if (
+                    self.attention_selector is not None
+                    or adaptive_visual_router is not None
+                    or static_visual_retention is not None
+                ):
                     for attention in draft_attention_modules:
                         if attention is not None:
                             attention.context_keep_indices = None
@@ -1164,6 +1341,8 @@ class InstrumentedDFlashDecoder:
             if not cut_context:
                 _crop_cache(draft_cache, start)
                 cached_key_entries = attention_key_entries[:start]
+            retention_candidate_predictions: dict[float, torch.Tensor] = {}
+            retention_replay_forward_s: dict[str, float] = {}
             if distribution_capture:
                 full_logits = self.draft._compute_draft_logits(
                     self.target,
@@ -1171,6 +1350,61 @@ class InstrumentedDFlashDecoder:
                     block_output_ids.to(device=target_lm_head_device),
                 )
                 del draft_hidden
+                if retention_replay_sink is not None:
+                    assert adaptive_visual_tensor is not None
+                    assert retention_replay_hidden_history is not None
+                    assert retention_replay_feature is not None
+                    assert retention_replay_side is not None
+                    retention_candidate_predictions[1.0] = (
+                        full_logits[0].argmax(dim=-1).detach().cpu()
+                    )
+                    replay_context_length = int(
+                        retention_replay_hidden_history.shape[1]
+                    )
+                    for retention in RETENTION_LEVELS[:-1]:
+                        selected_context = select_visual_context_indices(
+                            context_length=replay_context_length,
+                            visual_positions=adaptive_visual_tensor,
+                            position_ids=all_positions[..., :replay_context_length],
+                            retention=retention,
+                        )
+                        context_indices = selected_context.to(
+                            device=self.draft_device, dtype=torch.long
+                        )
+                        candidate_hidden_context = retention_replay_hidden_history.index_select(
+                            1, context_indices
+                        )
+                        candidate_context_positions = all_positions[
+                            ..., :replay_context_length
+                        ].to(device=self.draft_device).index_select(-1, context_indices)
+                        candidate_positions = torch.cat(
+                            (
+                                candidate_context_positions,
+                                block_position_ids.to(device=self.draft_device),
+                            ),
+                            dim=-1,
+                        )
+                        candidate_started = _now(self.draft_device)
+                        candidate_hidden = self.draft(
+                            target_hidden=candidate_hidden_context,
+                            noise_embedding=noise_embedding,
+                            position_ids=candidate_positions,
+                            past_key_values=None,
+                            use_cache=False,
+                            is_causal=False,
+                        )
+                        candidate_logits = self.draft._compute_draft_logits(
+                            self.target,
+                            candidate_hidden.to(device=target_lm_head_device),
+                            block_output_ids.to(device=target_lm_head_device),
+                        )
+                        retention_replay_forward_s[str(retention)] = (
+                            _now(self.draft_device) - candidate_started
+                        )
+                        retention_candidate_predictions[retention] = (
+                            candidate_logits[0].argmax(dim=-1).detach().cpu()
+                        )
+                        del candidate_hidden, candidate_logits, candidate_hidden_context
                 assert paired_cut_prompt_hidden is not None
                 assert paired_cut_prompt_positions is not None
                 cut_context_parts = [paired_cut_prompt_hidden, *paired_cut_generated_hidden]
@@ -1287,7 +1521,8 @@ class InstrumentedDFlashDecoder:
                 ).to(device=self.device)
                 verification_input_ids = block_output_ids.clone()
                 verification_input_ids[:, 1:] = proposals
-            draft_s += _now(self.device) - draft_started
+            block_draft_s = _now(self.device) - draft_started - block_selection_s
+            draft_s += block_draft_s
 
             verify_past_length = _cache_length(target_cache)
             verification_queries: dict[int, torch.Tensor] = {}
@@ -1401,6 +1636,50 @@ class InstrumentedDFlashDecoder:
                     }
                 )
             proposal_position_start = start - prompt_length + 1
+            if retention_replay_sink is not None:
+                assert distribution_target_ids is not None
+                assert adaptive_visual_tensor is not None
+                assert retention_replay_feature is not None
+                assert retention_replay_side is not None
+                expected_ids = distribution_target_ids[
+                    proposal_position_start : proposal_position_start + valid_proposals
+                ]
+                accepted_prefixes: dict[str, int] = {}
+                for retention in RETENTION_LEVELS:
+                    predictions = retention_candidate_predictions[retention][
+                        :valid_proposals
+                    ].tolist()
+                    prefix = 0
+                    for prediction, expected in zip(
+                        predictions, expected_ids, strict=True
+                    ):
+                        if int(prediction) != int(expected):
+                            break
+                        prefix += 1
+                    accepted_prefixes[str(retention)] = prefix
+                replay_record = {
+                    **dict(retention_replay_metadata or {}),
+                    "record_type": "adaptive_visual_retention_block",
+                    "visual_token_count": int(adaptive_visual_tensor.numel()),
+                    "answer_position": int(start - prompt_length),
+                    "recent_prefix_lengths": list(retention_prefix_history),
+                    "accepted_prefix_by_retention": accepted_prefixes,
+                    "target_proposal_token_ids": [int(value) for value in expected_ids],
+                    "proposal_count": int(valid_proposals),
+                    "anchor_position": int(start - prompt_length),
+                    "anchor_token_id": int(block_output_ids[0, 0].item()),
+                    "candidate_replay_forward_s": retention_replay_forward_s,
+                }
+                if valid_proposals > 0:
+                    retention_replay_sink(
+                        retention_replay_feature[0].detach().to(
+                            device="cpu", dtype=torch.float32
+                        ),
+                        retention_replay_side[0].detach().to(
+                            device="cpu", dtype=torch.float32
+                        ),
+                        replay_record,
+                    )
             proposal_positions = list(
                 range(proposal_position_start, proposal_position_start + proposals.shape[1])
             )
@@ -1433,6 +1712,11 @@ class InstrumentedDFlashDecoder:
             start += emitted
             _crop_cache(target_cache, start)
             new_target_hidden = new_target_hidden[:, :emitted, :]
+            if retention_replay_sink is not None:
+                assert retention_replay_hidden_history is not None
+                retention_replay_hidden_history = torch.cat(
+                    (retention_replay_hidden_history, new_target_hidden), dim=1
+                )
             if cut_context:
                 target_hidden = torch.cat([target_hidden, new_target_hidden], dim=1)
                 cut_target_key_entries.extend(emitted_key_entries)
@@ -1442,7 +1726,8 @@ class InstrumentedDFlashDecoder:
             if distribution_capture:
                 paired_cut_generated_hidden.append(new_target_hidden)
             selection_metadata = {
-                "method": self.attention_selector or "dense",
+                "method": self.attention_selector
+                or (adaptive_route["method"] if adaptive_route is not None else "dense"),
                 "context_tokens_available": int(draft_context_length),
                 "context_tokens_used": int(
                     selected_for_draft.numel()
@@ -1454,6 +1739,8 @@ class InstrumentedDFlashDecoder:
                     and selected_for_draft is None
                 ),
             }
+            if adaptive_route is not None:
+                selection_metadata.update(adaptive_route)
             if self.attention_selector is not None:
                 selection_started = _now(self.device)
                 query_count = accepted + 1
@@ -1478,11 +1765,17 @@ class InstrumentedDFlashDecoder:
                     token_scores,
                     self.context_budget,
                 ).to(device=self.draft_device)
-                selection_s += _now(self.device) - selection_started
+                attention_selection_s = _now(self.device) - selection_started
+                selection_s += attention_selection_s
+                block_selection_s += attention_selection_s
                 selection_metadata["next_context_tokens_selected"] = int(
                     active_context_indices.numel()
                 )
                 selection_metadata["next_context_budget"] = self.context_budget
+            if adaptive_visual_router is not None or retention_replay_sink is not None:
+                retention_prefix_history = [
+                    *retention_prefix_history[1:], int(accepted)
+                ]
             stop_hit = any(
                 int(token_id) in stop_ids
                 for token_id in output_ids[0, prompt_length : min(start + 1, max_length)].tolist()
@@ -1517,6 +1810,8 @@ class InstrumentedDFlashDecoder:
                         [next_anchor_token_id]
                     ),
                     "context_selection": selection_metadata,
+                    "draft_s": float(block_draft_s),
+                    "selection_s": float(block_selection_s),
                     "is_partial_block": int(proposals.shape[1]) < block_size - 1,
                     "is_terminal": bool(stop_hit or start >= max_length - 1),
                 }
@@ -2349,13 +2644,36 @@ def build_parser() -> argparse.ArgumentParser:
             "cuts values; cut removes visual positions from DFlash context"
         ),
     )
+    parser.add_argument(
+        "--adaptive-router-checkpoint",
+        type=Path,
+        default=None,
+        help=(
+            "optional five-level visual-retention router checkpoint; routes only "
+            "DFlash context while target verification keeps the full video"
+        ),
+    )
+    parser.add_argument(
+        "--static-visual-retention",
+        type=float,
+        choices=RETENTION_LEVELS,
+        default=None,
+        help="force one retention level; useful for measuring per-level draft cost",
+    )
     return parser
 
 
 def _resolve_path_arguments(args: argparse.Namespace) -> argparse.Namespace:
     """Make all repository-relative inference paths independent of ``cwd``."""
 
-    for name in ("manifest", "video_root", "draft_config", "output", "output_dir"):
+    for name in (
+        "manifest",
+        "video_root",
+        "draft_config",
+        "output",
+        "output_dir",
+        "adaptive_router_checkpoint",
+    ):
         value = getattr(args, name, None)
         if value is not None:
             setattr(args, name, resolve_workspace_path(value))
@@ -2419,6 +2737,31 @@ def run_comparison(args: argparse.Namespace) -> dict[str, Any]:
     requested_ablation_mode = str(
         getattr(args, "visual_ablation_mode", "zero")
     )
+    adaptive_router_path = getattr(args, "adaptive_router_checkpoint", None)
+    static_visual_retention = getattr(args, "static_visual_retention", None)
+    if adaptive_router_path is not None and static_visual_retention is not None:
+        raise ValueError("adaptive router and static visual retention cannot be combined")
+    if (adaptive_router_path is not None or static_visual_retention is not None) and requested_ablation_layers:
+        raise ValueError(
+            "visual retention routing cannot be combined with visual hidden ablation"
+        )
+    adaptive_router = None
+    adaptive_router_metadata: dict[str, Any] | None = None
+    if adaptive_router_path is not None:
+        adaptive_router, adaptive_router_metadata = load_router_checkpoint(
+            adaptive_router_path,
+            map_location="cpu",
+        )
+        expected_config_hash = (
+            adaptive_router_metadata.get("model_provenance") or {}
+        ).get("draft_config_sha256")
+        actual_config_hash = hashlib.sha256(
+            Path(args.draft_config).read_bytes()
+        ).hexdigest()
+        if expected_config_hash and expected_config_hash != actual_config_hash:
+            raise ValueError(
+                "router was trained for a different DFlash config than --draft-config"
+            )
     report: dict[str, Any] = {
         "target_model": args.target_model,
         "draft_config": str(args.draft_config),
@@ -2441,6 +2784,13 @@ def run_comparison(args: argparse.Namespace) -> dict[str, Any]:
             "mode": requested_ablation_mode,
             "requested_layer_ids": requested_ablation_layers,
         },
+        "adaptive_visual_retention": {
+            "enabled": adaptive_router is not None,
+            "checkpoint": str(adaptive_router_path) if adaptive_router_path else None,
+            "metadata": adaptive_router_metadata,
+            "policy": "per_verified-prefix argmax over 0, 10, 25, 50, 100 percent",
+        },
+        "static_visual_retention": static_visual_retention,
         "preprocessing": {
             "num_frames": args.num_frames,
             "video_min_pixels": args.video_min_pixels,
@@ -2511,6 +2861,16 @@ def run_comparison(args: argparse.Namespace) -> dict[str, Any]:
                 stop_token_ids=_eos_token_ids(processor, target),
                 prefill_target_hidden_transform=visual_ablation,
                 prefill_target_context_keep_mask=visual_context_keep_mask,
+                adaptive_visual_router=adaptive_router,
+                adaptive_visual_positions=(
+                    torch.nonzero(
+                        _visual_token_mask(prompt.inputs["input_ids"], target),
+                        as_tuple=False,
+                    ).flatten()
+                    if adaptive_router is not None or static_visual_retention is not None
+                    else None
+                ),
+                static_visual_retention=static_visual_retention,
             )
             result = _checkpoint_result(
                 label=label,

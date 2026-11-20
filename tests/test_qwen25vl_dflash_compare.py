@@ -6,6 +6,7 @@ import pytest
 import torch
 from torch import nn
 
+import src.infer.qwen25vl_dflash_compare as dflash_compare
 from src.infer.qwen25vl_dflash_compare import (
     InstrumentedDFlashDecoder,
     PreparedVideoPrompt,
@@ -29,6 +30,7 @@ from src.infer.qwen25vl_dflash_compare import (
     summarize_dflash_attention,
     validate_report_success,
 )
+from src.infer.adaptive_visual_retention import AdaptiveVisualRetentionClassifier
 from src.infer.verify_attention_selectors import (
     causal_mean_attention,
     reduce_attention_scores,
@@ -590,7 +592,7 @@ class _Cache:
         return self.length
 
     def crop(self, length):
-        self.length = int(length)
+        self.length = max(0, self.length + int(length)) if int(length) < 0 else int(length)
 
 
 class _Embedding(nn.Module):
@@ -737,6 +739,148 @@ def test_instrumented_decoder_accepts_stub_block_and_forwards_video_once():
         input_ids.shape[1] + result.acceptance_rounds[0]["effective_emitted_tokens"] + draft.block_size,
     )
     assert torch.all(target.calls[1]["attention_mask"] == 1)
+
+
+def test_adaptive_router_filters_only_dflash_context_and_reports_each_decision():
+    class RoutedDraft(_Draft):
+        def __init__(self):
+            self.layers = [SimpleNamespace(self_attn=SimpleNamespace())]
+            self.seen_context_indices = []
+
+        def __call__(self, target_hidden, noise_embedding, **kwargs):
+            self.seen_context_indices.append(
+                self.layers[0].self_attn.context_keep_indices.detach().cpu().tolist()
+            )
+            return super().__call__(target_hidden, noise_embedding, **kwargs)
+
+    target = _Target()
+    target.config = SimpleNamespace(video_token_id=2)
+    draft = RoutedDraft()
+    router = AdaptiveVisualRetentionClassifier(target_feature_size=8, hidden_size=4)
+    with torch.no_grad():
+        for parameter in router.parameters():
+            parameter.zero_()
+        router.classifier[-1].bias[0] = 10.0
+
+    decoder = InstrumentedDFlashDecoder(target, draft, device=torch.device("cpu"))
+    result = decoder.decode(
+        input_ids=torch.tensor([[1, 2, 3]]),
+        position_ids=torch.arange(3).view(1, 3),
+        target_kwargs={"pixel_values_videos": torch.ones(1)},
+        max_new_tokens=5,
+        stop_token_ids=[],
+        adaptive_visual_router=router,
+        adaptive_visual_positions=[1],
+    )
+
+    assert result.acceptance_rounds
+    selection = result.acceptance_rounds[0]["context_selection"]
+    assert selection["method"] == "adaptive_visual_retention"
+    assert selection["retention_class"] == 0
+    assert selection["retention_fraction"] == 0.0
+    assert selection["visual_tokens_retained"] == 0
+    assert draft.seen_context_indices[0] == [0, 2]
+    assert target.calls[0]["has_video"] is True
+    assert all(call["has_video"] is False for call in target.calls[1:])
+
+
+def test_retention_replay_emits_all_five_prefixes_without_changing_target_trajectory(monkeypatch):
+    class ReplayDraft(_Draft):
+        def __call__(self, target_hidden, noise_embedding, **kwargs):
+            past = kwargs.get("past_key_values")
+            if kwargs.get("use_cache") and past is not None:
+                past.crop(
+                    past.get_seq_length()
+                    + target_hidden.shape[1]
+                    + noise_embedding.shape[1]
+                )
+            return super().__call__(target_hidden, noise_embedding, **kwargs)
+
+        def _compute_draft_logits(self, target, draft_hidden, block_output_ids):
+            del block_output_ids
+            return target.lm_head(draft_hidden[:, -self.block_size + 1 :, :])
+
+    target = _Target()
+    target.config = SimpleNamespace(video_token_id=2)
+    records = []
+    paired_count = 0
+
+    def collect_pair(full_logits, cut_logits, target_ids, _metadata):
+        nonlocal paired_count
+        paired_count += len(target_ids)
+        assert full_logits.shape == cut_logits.shape
+
+    def collect_retention(features, side_features, metadata):
+        records.append((features, side_features, metadata))
+
+    target_ids = [4, 5, 6, 7, 8]
+    monkeypatch.setattr(dflash_compare, "_new_cache", lambda: _Cache())
+    result = InstrumentedDFlashDecoder(
+        target,
+        ReplayDraft(),
+        device=torch.device("cpu"),
+    ).decode(
+        input_ids=torch.tensor([[1, 2, 3]]),
+        position_ids=torch.arange(3).view(1, 3),
+        target_kwargs={"pixel_values_videos": torch.ones(1)},
+        max_new_tokens=5,
+        stop_token_ids=[],
+        distribution_cut_keep_mask=torch.tensor([True, False, True]),
+        distribution_target_ids=target_ids,
+        distribution_sink=collect_pair,
+        retention_replay_sink=collect_retention,
+        retention_replay_metadata={"sample_id": "sample", "video_id": "video"},
+        adaptive_visual_positions=[1],
+    )
+
+    assert result.output_ids[0, 3:].tolist() == target_ids
+    assert paired_count > 0
+    assert records
+    for features, side, metadata in records:
+        assert features.shape == (8,)
+        assert side.shape == (5,)
+        assert metadata["sample_id"] == "sample"
+        assert metadata["proposal_count"] > 0
+        assert set(metadata["accepted_prefix_by_retention"]) == {
+            "0.0",
+            "0.1",
+            "0.25",
+            "0.5",
+            "1.0",
+        }
+
+
+def test_static_retention_records_per_round_cost_components():
+    class RoutedDraft(_Draft):
+        def __init__(self):
+            self.layers = [SimpleNamespace(self_attn=SimpleNamespace())]
+            self.seen_context_indices = []
+
+        def __call__(self, target_hidden, noise_embedding, **kwargs):
+            selected = self.layers[0].self_attn.context_keep_indices
+            self.seen_context_indices.append(selected.detach().cpu().tolist())
+            return super().__call__(target_hidden, noise_embedding, **kwargs)
+
+    draft = RoutedDraft()
+    result = InstrumentedDFlashDecoder(
+        _Target(), draft, device=torch.device("cpu")
+    ).decode(
+        input_ids=torch.tensor([[1, 2, 3, 4]]),
+        position_ids=torch.arange(4).view(1, 4),
+        target_kwargs=None,
+        max_new_tokens=3,
+        stop_token_ids=[],
+        adaptive_visual_positions=[1, 2],
+        static_visual_retention=0.5,
+    )
+
+    selection = result.acceptance_rounds[0]["context_selection"]
+    assert selection["method"] == "static_visual_retention"
+    assert selection["retention_fraction"] == 0.5
+    assert selection["visual_tokens_retained"] == 1
+    assert len(draft.seen_context_indices[0]) == 3
+    assert result.acceptance_rounds[0]["draft_s"] >= 0
+    assert result.acceptance_rounds[0]["selection_s"] >= 0
 
 
 def test_qwen25vl_speculative_decode_matches_greedy_on_cpu_with_bf16_eager(request):
