@@ -115,10 +115,11 @@ def _evaluate_record(
         target_output = target.generate(
             input_ids=input_ids,
             attention_mask=attention_mask,
-            position_ids=position_ids,
             **media,
             max_new_tokens=max_new_tokens,
             do_sample=False,
+            repetition_penalty=1.0,
+            temperature=None,
             use_cache=True,
             **({"eos_token_id": stop_ids} if stop_ids else {}),
         )

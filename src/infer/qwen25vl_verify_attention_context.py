@@ -178,6 +178,7 @@ def _sample_result(
                     else None
                 ),
                 adaptive_visual_router=adaptive_router if is_adaptive else None,
+                sequential_target_verify=bool(getattr(args, "sequential_target_verify", False)),
             )
             output_tokens = speculative.output_ids[
                 0, prompt_length:
@@ -320,6 +321,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="run five fixed visual-retention arms for per-level cost profiling",
     )
     parser.add_argument(
+        "--sequential-target-verify",
+        action="store_true",
+        help="verify one target token at a time for calibrated cost profiling",
+    )
+    parser.add_argument(
         "--adaptive-router-checkpoint",
         type=Path,
         default=None,
@@ -346,6 +352,8 @@ def run_experiment(args: argparse.Namespace) -> dict[str, Any]:
         ).expanduser().resolve(strict=True)
     if args.adaptive_router_checkpoint is not None and args.static_retention_sweep:
         raise ValueError("adaptive router and static retention sweep cannot be combined")
+    if args.sequential_target_verify and not args.static_retention_sweep:
+        raise ValueError("sequential target verification requires a static retention sweep")
     output_path = Path(args.output).expanduser().resolve()
     device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
@@ -392,6 +400,9 @@ def run_experiment(args: argparse.Namespace) -> dict[str, Any]:
         "max_new_tokens": int(args.max_new_tokens),
         "num_frames": int(args.num_frames),
         "target_attention_backend": args.target_attention,
+        "target_verification_mode": (
+            "sequential" if args.sequential_target_verify else "batched"
+        ),
         "order_seed": ORDER_SEED,
         "selector_layers_zero_based": {"M0": 18, "M1": 18, "M2": 18, "M3": 18, "M5": 35},
         "selection_policy": (
@@ -417,9 +428,14 @@ def run_experiment(args: argparse.Namespace) -> dict[str, Any]:
             "max_new_tokens",
             "num_frames",
             "target_attention_backend",
+            "target_verification_mode",
             "methods",
         )
-        if any(prior.get(key) != report.get(key) for key in invariant_keys):
+        if any(
+            prior.get(key, "batched" if key == "target_verification_mode" else None)
+            != report.get(key)
+            for key in invariant_keys
+        ):
             raise ValueError("existing report protocol does not match this resumed run")
         prior_router = prior.get("adaptive_visual_retention", {})
         if any(

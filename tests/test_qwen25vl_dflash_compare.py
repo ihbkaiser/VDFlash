@@ -784,7 +784,67 @@ def test_adaptive_router_filters_only_dflash_context_and_reports_each_decision()
     assert all(call["has_video"] is False for call in target.calls[1:])
 
 
+def test_static_retention_can_verify_sequentially_for_cost_profiling(monkeypatch):
+    class ShapeSensitiveTarget(_Target):
+        def __call__(self, input_ids, **kwargs):
+            output = super().__call__(input_ids, **kwargs)
+            if "pixel_values_videos" not in kwargs and input_ids.shape[1] > 1:
+                output.logits = torch.roll(output.logits, shifts=1, dims=-1)
+            return output
+
+    monkeypatch.setattr(dflash_compare, "_new_cache", lambda: _Cache())
+    decoder = InstrumentedDFlashDecoder(ShapeSensitiveTarget(), _Draft(), device=torch.device("cpu"))
+    result = decoder.decode(
+        input_ids=torch.tensor([[1, 2, 3]]),
+        position_ids=torch.arange(3).view(1, 3),
+        target_kwargs={"pixel_values_videos": torch.ones(1)},
+        max_new_tokens=5,
+        stop_token_ids=[],
+        static_visual_retention=0.0,
+        adaptive_visual_positions=[1],
+        sequential_target_verify=True,
+    )
+    assert result.output_ids[0, 3:].tolist() == [4, 5, 6, 7, 8]
+    assert result.target_forward_calls == 1 + len(result.acceptance_rounds) * _Draft.block_size
+
+
+def test_static_retention_profile_parser_accepts_sequential_verification():
+    from src.infer.qwen25vl_verify_attention_context import build_parser
+
+    args = build_parser().parse_args(["--static-retention-sweep", "--sequential-target-verify"])
+    assert args.sequential_target_verify is True
+
+
+def test_sequential_verification_stops_after_first_rejected_proposal(monkeypatch):
+    class RejectingDraft(_Draft):
+        def _sample_draft_tokens(self, target, draft_hidden, block_output_ids):
+            return torch.zeros((1, self.block_size - 1), dtype=torch.long)
+
+    monkeypatch.setattr(dflash_compare, "_new_cache", lambda: _Cache())
+    result = InstrumentedDFlashDecoder(
+        _Target(), RejectingDraft(), device=torch.device("cpu")
+    ).decode(
+        input_ids=torch.tensor([[1, 2, 3]]),
+        position_ids=torch.arange(3).view(1, 3),
+        target_kwargs={"pixel_values_videos": torch.ones(1)},
+        max_new_tokens=5,
+        stop_token_ids=[],
+        static_visual_retention=0.0,
+        adaptive_visual_positions=[1],
+        sequential_target_verify=True,
+    )
+    assert result.output_ids[0, 3:].tolist() == [4, 5, 6, 7, 8]
+    assert result.target_forward_calls == 1 + len(result.acceptance_rounds)
+
+
 def test_retention_replay_emits_all_five_prefixes_without_changing_target_trajectory(monkeypatch):
+    class ShapeSensitiveTarget(_Target):
+        def __call__(self, input_ids, **kwargs):
+            output = super().__call__(input_ids, **kwargs)
+            if "pixel_values_videos" not in kwargs and input_ids.shape[1] > 1:
+                output.logits = torch.roll(output.logits, shifts=1, dims=-1)
+            return output
+
     class ReplayDraft(_Draft):
         def __call__(self, target_hidden, noise_embedding, **kwargs):
             past = kwargs.get("past_key_values")
@@ -800,7 +860,7 @@ def test_retention_replay_emits_all_five_prefixes_without_changing_target_trajec
             del block_output_ids
             return target.lm_head(draft_hidden[:, -self.block_size + 1 :, :])
 
-    target = _Target()
+    target = ShapeSensitiveTarget()
     target.config = SimpleNamespace(video_token_id=2)
     records = []
     paired_count = 0

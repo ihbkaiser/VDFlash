@@ -17,8 +17,10 @@ def summarize_reports(paths: Sequence[Path]) -> dict[str, Any]:
         lambda: {level: [] for level in RETENTION_LEVELS}
     )
     videos: dict[int, set[str]] = defaultdict(set)
+    verification_modes: set[str] = set()
     for path in paths:
         report = json.loads(path.read_text(encoding="utf-8"))
+        verification_modes.add(str(report.get("target_verification_mode", "batched")))
         expected_methods = {f"retention_{level:g}" for level in RETENTION_LEVELS}
         if set(report.get("methods", [])) != expected_methods:
             raise ValueError(f"report is not a complete static retention sweep: {path}")
@@ -51,6 +53,8 @@ def summarize_reports(paths: Sequence[Path]) -> dict[str, Any]:
                 videos[bucket].add(sample_id)
     if not observations:
         raise ValueError("no static retention timing observations were found")
+    if len(verification_modes) != 1:
+        raise ValueError("static retention reports use different target verification modes")
 
     profiles: dict[str, dict[str, float]] = {}
     details: dict[str, Any] = {}
@@ -76,6 +80,7 @@ def summarize_reports(paths: Sequence[Path]) -> dict[str, Any]:
             }
     return {
         "measurement_scope": "median_measured_draft_plus_selection_ms_per_block",
+        "target_verification_mode": verification_modes.pop(),
         "profiles": profiles,
         "details": details,
         "source_reports": [str(path) for path in paths],

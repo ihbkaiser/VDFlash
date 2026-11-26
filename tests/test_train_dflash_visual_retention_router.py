@@ -112,6 +112,7 @@ def test_cost_summary_uses_measured_per_round_draft_and_selection_time(tmp_path)
     levels = [f"retention_{level:g}" for level in RETENTION_LEVELS]
     report = {
         "methods": levels,
+        "target_verification_mode": "sequential",
         "samples": [
             {
                 "sample_id": "video-a",
@@ -138,3 +139,4 @@ def test_cost_summary_uses_measured_per_round_draft_and_selection_time(tmp_path)
     assert summary["profiles"]["400"]["0.0"] == 2.1
     assert summary["details"]["400"]["video_count"] == 1
     assert summary["details"]["400"]["levels"]["1.0"]["block_count"] == 2
+    assert summary["target_verification_mode"] == "sequential"

@@ -91,6 +91,8 @@ Tạo một bản config replay mới từ config hiện có, đổi `run_id` v�
 
 Chạy `python -m src.analyze.Validate_Sparrow_hypothesises.run_dflash_distribution_replay --config CONFIG.json`. Mỗi cặp video–budget tạo file `pairs/*.adaptive.pt` chứa target feature state, side features, số proposal đúng liên tiếp ở cả năm mức và provenance. Replay chạy các candidate mức thấp bằng forward không cache trên cùng anchor và cùng target-greedy trajectory; đây là bước tạo nhãn offline, có thể tốn thời gian và memory. Dùng output directory mới vì artifact full/cut cũ không có hidden state hoặc các mức trung gian.
 
+Khi thu adaptive replay, target verify từng token theo cùng dạng forward như greedy target để giảm sai khác số học giữa forward một token và forward cả block. Thời gian verify trong replay vì vậy không đại diện cho speculative decoding thông thường. Cost profile và latency end-to-end cần được đo riêng bằng các chế độ inference ở dưới.
+
 ### 2. Đo cost profile qua đường runtime
 
 Chạy static sweep trên video thuộc từng budget, cùng model, backend và cấu hình inference. Ví dụ cho một budget:
@@ -99,6 +101,7 @@ Chạy static sweep trên video thuộc từng budget, cùng model, backend và 
 python -m src.infer.qwen25vl_verify_attention_context \
   --sample-indices 0 9 19 29 39 49 \
   --static-retention-sweep \
+  --sequential-target-verify \
   --visual-token-bucket 25000 \
   --output results/infer/retention_sweep_25k.json
 ```
@@ -112,6 +115,8 @@ python -m src.analyze.Validate_Sparrow_hypothesises.summarize_dflash_visual_rete
 ```
 
 Profile này dùng median chi phí `draft + selection` theo block cho từng visual-token bucket, gộp qua các vị trí trong đáp án; chi phí hiện chưa được điều kiện hóa theo `answer_position`, dù router nhận feature này. Vì vậy profile phù hợp để tạo nhãn khởi đầu, còn lựa chọn cuối cùng phải dựa trên latency end-to-end của decode tự do held-out. Chi phí router được tính riêng trong decode tự do cuối cùng, do nó không thuộc một lớp retention cụ thể.
+
+Với `--sequential-target-verify`, mỗi proposal được target kiểm tra tuần tự tới lỗi đầu tiên để dùng cùng dạng phép tính như target greedy. Profile chỉ dùng thời gian draft và selection. Thời gian verify và throughput của chế độ này cần được ghi nhận riêng khi so với inference verify theo block. Tham số `--visual-token-bucket` chỉ là nhãn, nên đặt số frame và pixel theo calibration của từng video và kiểm tra số visual token thực tế trước khi tổng hợp.
 
 ### 3. Train và đánh giá router
 
@@ -138,4 +143,6 @@ python -m src.infer.qwen25vl_verify_attention_context \
 
 ### Trạng thái thực nghiệm
 
-Đã thêm module classifier/checkpoint, nested temporal/spatial selection, runtime route, fixed-trajectory five-level replay, cost-profile summarizer, train/evaluation CLI và CPU regression tests. Chưa chạy replay năm mức, chưa đo cost trên GPU, chưa train router từ các record mới và chưa có held-out free-running kết quả. Môi trường hiện tại không có NVIDIA driver tương thích nên các kết quả đó vẫn là điều kiện cần trước khi tuyên bố cải thiện performance. Các con số oracle và pilot trong phần trên vẫn là kết quả cũ, không phải kết quả của implementation này.
+Đã thu replay năm mức cho 50 video ở 3K và 25K, đo cost trên RTX 3090 với sáu video train và train một router thăm dò. Lần train đầu dùng 8.942 block đủ 15 proposal, chia 30/10/10 video và hệ số chi phí khởi đầu 0,02006 token/ms. Trên test offline, utility router theo trung bình video là 1,246 so với 1,276 của static chọn trên validation. Router gần như luôn chọn 0% ở cả hai budget. Báo cáo và checkpoint nằm trong `results/adaptive_retention_collection_20261120/`.
+
+Cost profile dùng verify tuần tự để giữ greedy output và chỉ đo `draft + selection`. Verify theo block của runtime trước đó cho output khác target trên cả 60 lượt static sweep đã thử. Cần kiểm tra greedy output và latency của decode tự do held-out trước khi kết luận về performance. Các số oracle và pilot ở trên vẫn là kết quả cũ trên fixed Full anchors.

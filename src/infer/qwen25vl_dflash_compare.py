@@ -803,6 +803,7 @@ class InstrumentedDFlashDecoder:
         retention_replay_sink: Callable[[torch.Tensor, torch.Tensor, dict[str, Any]], None]
         | None = None,
         retention_replay_metadata: Mapping[str, Any] | None = None,
+        sequential_target_verify: bool = False,
     ) -> SpeculativeDecodeResult:
         if input_ids.ndim != 2 or input_ids.shape[0] != 1:
             raise ValueError("DFlash inference currently supports batch size one")
@@ -810,6 +811,8 @@ class InstrumentedDFlashDecoder:
             raise ValueError("max_new_tokens must be non-negative")
         if distribution_max_rounds is not None and distribution_max_rounds <= 0:
             raise ValueError("distribution_max_rounds must be positive")
+        if sequential_target_verify and self.attention_selector is not None:
+            raise ValueError("sequential verification does not support attention selectors")
         if adaptive_visual_router is not None and self.attention_selector is not None:
             raise ValueError(
                 "adaptive visual retention and verify-attention selection cannot be combined"
@@ -1545,7 +1548,41 @@ class InstrumentedDFlashDecoder:
             }
             verify_started = _now(self.device)
             transform_length = accepted + 1 if distribution_capture else None
-            if self.attention_selector is None:
+            sequential_verify = (
+                sequential_target_verify
+                or (retention_replay_sink is not None and self.attention_selector is None)
+            )
+            if sequential_verify:
+                # Match the single-token target forwards used to construct the
+                # greedy trajectory, including their numerical execution shape.
+                token_logits = []
+                token_hidden = []
+                for token_index in range(block_output_ids.shape[1]):
+                    step_kwargs = dict(verify_kwargs)
+                    step_kwargs["input_ids"] = verification_input_ids[:, token_index : token_index + 1]
+                    step_kwargs["position_ids"] = block_position_ids[..., token_index : token_index + 1]
+                    step_kwargs["cache_position"] = verify_kwargs["cache_position"][token_index : token_index + 1]
+                    step_kwargs["attention_mask"] = verify_kwargs["attention_mask"][
+                        :, : verify_past_length + token_index + 1
+                    ]
+                    step_kwargs["past_key_values"] = target_cache
+                    target_output, step_hidden = self._target_forward_with_context(step_kwargs)
+                    target_cache = target_output.past_key_values
+                    token_logits.append(target_output.logits)
+                    token_hidden.append(step_hidden)
+                    if (
+                        sequential_target_verify
+                        and not distribution_capture
+                        and token_index < proposals.shape[1]
+                        and not torch.equal(
+                            target_output.logits[:, -1, :].argmax(dim=-1),
+                            proposals[:, token_index],
+                        )
+                    ):
+                        break
+                target_output.logits = torch.cat(token_logits, dim=1)
+                new_target_hidden = torch.cat(token_hidden, dim=1)
+            elif self.attention_selector is None:
                 target_output, new_target_hidden = self._target_forward_with_context(
                     verify_kwargs
                 )
@@ -1558,18 +1595,32 @@ class InstrumentedDFlashDecoder:
                     target_output, new_target_hidden = self._target_forward_with_context(
                         verify_kwargs
                     )
+            context_kwargs = verify_kwargs
+            if sequential_verify and new_target_hidden.shape[1] != block_output_ids.shape[1]:
+                context_kwargs = dict(verify_kwargs)
+                context_kwargs["cache_position"] = verify_kwargs["cache_position"][
+                    : new_target_hidden.shape[1]
+                ]
             new_target_hidden = process_context_features(
                 new_target_hidden,
-                verify_kwargs,
+                context_kwargs,
                 transform_length=transform_length,
             )
             verify_s += _now(self.device) - verify_started
-            target_calls += 1
+            target_calls += (
+                len(token_logits)
+                if sequential_verify
+                else 1
+            )
             if getattr(target_output, "past_key_values", None) is not None:
                 target_cache = target_output.past_key_values
             posterior = target_output.logits.argmax(dim=-1).to(self.device)
             if not distribution_capture:
-                proposal_matches = verification_input_ids[:, 1:] == posterior[:, :-1]
+                checked_proposals = min(proposals.shape[1], posterior.shape[1])
+                proposal_matches = (
+                    verification_input_ids[:, 1 : checked_proposals + 1]
+                    == posterior[:, :checked_proposals]
+                )
                 accepted = int(proposal_matches.cumprod(dim=1).sum(dim=1)[0].item())
             verifier_check_count = 0
             verifier_unused_tail_mismatch_count = 0

@@ -786,6 +786,7 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         retained_context_count = num_input_tokens
         visual_context_counts = None
         if visual_retention is not None:
+            synchronize_target_device()
             selection_started = time.perf_counter()
             from specforge.algorithms.common.dflash_self_distill import (
                 build_visual_context_keep_mask,
@@ -808,13 +809,19 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
                     if value is not None:
                         visual_token_ids.add(int(value))
             prompt_positions = position_ids[..., :num_input_tokens]
-            context_keep_mask = build_visual_context_keep_mask(
-                input_ids,
-                prompt_positions,
-                visual_token_ids=sorted(visual_token_ids),
-                retention=visual_retention,
-                selector=visual_selector,
-            )
+            sorted_visual_ids = sorted(visual_token_ids)
+            if visual_retention == 0.0:
+                context_keep_mask = torch.ones_like(input_ids, dtype=torch.bool)
+                for token_id in sorted_visual_ids:
+                    context_keep_mask &= input_ids != int(token_id)
+            else:
+                context_keep_mask = build_visual_context_keep_mask(
+                    input_ids,
+                    prompt_positions,
+                    visual_token_ids=sorted_visual_ids,
+                    retention=visual_retention,
+                    selector=visual_selector,
+                )
             draft_prompt_positions = torch.nonzero(
                 context_keep_mask[0], as_tuple=False
             ).flatten()
@@ -837,6 +844,7 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
                 1, draft_prompt_positions.to(target_hidden.device)
             )
             draft_prompt_positions = draft_prompt_positions.to(position_ids.device)
+            synchronize_target_device()
             visual_selection_time = time.perf_counter() - selection_started
 
         # Decode stage
