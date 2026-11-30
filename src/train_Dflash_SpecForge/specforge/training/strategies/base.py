@@ -531,6 +531,11 @@ class DFlashTrainStrategy(DraftTrainStrategy):
         cached = {key: t[key].to(device) for key in (
             "cached_anchors", "cached_block_keep_mask", "cached_teacher_output", "cached_visual_keep_mask"
         ) if key in t}
+        modality = (
+            {"visual_token_mask": t["visual_token_mask"].to(device)}
+            if "visual_token_mask" in t
+            else {}
+        )
         loss, accuracy, model_metrics = self.dflash_model(
             input_ids=t["input_ids"].to(device),
             hidden_states=t["hidden_states"].to(device),
@@ -540,6 +545,7 @@ class DFlashTrainStrategy(DraftTrainStrategy):
                 if "position_ids" in t
                 else None
             ),
+            **modality,
             **cached,
         )
         metrics = {"accuracy": accuracy.detach()}

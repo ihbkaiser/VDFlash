@@ -636,9 +636,8 @@ def build_training_run(
                 cfg.data.msd_visual_hidden_states_path or None
             ),
             hidden_state_phase=cfg.data.hidden_state_phase,
-            expected_target_model_revision=(
-                bundle.target_model_revision if t.dflash_self_distill else None
-            ),
+            expected_target_model=cfg.model.target_model_path,
+            expected_target_model_revision=bundle.target_model_revision,
             eval_hidden_states_path=cfg.data.eval_hidden_states_path or None,
             draft_model=bundle.model,
             target_head=bundle.target_head,

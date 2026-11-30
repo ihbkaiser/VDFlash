@@ -23,7 +23,7 @@ def _lcs_length(left: list[str], right: list[str]) -> int:
         current = [0]
         for index, right_item in enumerate(right, start=1):
             current.append(
-                previous[index - 1]
+                previous[index - 1] + 1
                 if left_item == right_item
                 else max(previous[index], current[-1])
             )
@@ -32,8 +32,8 @@ def _lcs_length(left: list[str], right: list[str]) -> int:
 
 
 def _rouge_l(reference: str, candidate: str) -> float:
-    reference_tokens = reference.split()
-    candidate_tokens = candidate.split()
+    reference_tokens = _WORD_RE.findall((reference or "").lower())
+    candidate_tokens = _WORD_RE.findall((candidate or "").lower())
     if not reference_tokens or not candidate_tokens:
         return 1.0 if reference_tokens == candidate_tokens else 0.0
     score = _lcs_length(reference_tokens, candidate_tokens)

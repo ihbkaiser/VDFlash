@@ -345,6 +345,7 @@ class OnlineDFlashModel(nn.Module):
         anchor_positions: Optional[torch.Tensor] = None,
         block_keep_mask: Optional[torch.Tensor] = None,
         context_keep_mask: Optional[torch.Tensor] = None,
+        visual_token_mask: Optional[torch.Tensor] = None,
         draft_model: Optional[DFlashDraftModel] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         bsz, seq_len = input_ids.shape
@@ -366,6 +367,14 @@ class OnlineDFlashModel(nn.Module):
                 "context_keep_mask must have shape [batch, sequence], "
                 f"got {tuple(context_keep_mask.shape)} for {(bsz, seq_len)}"
             )
+        if visual_token_mask is not None:
+            if visual_token_mask.dtype != torch.bool:
+                raise ValueError("visual_token_mask must have boolean dtype")
+            if tuple(visual_token_mask.shape) != (bsz, seq_len):
+                raise ValueError(
+                    "visual_token_mask must have shape [batch, sequence], "
+                    f"got {tuple(visual_token_mask.shape)} for {(bsz, seq_len)}"
+                )
 
         noise_embedding = self._create_noise_embed(
             input_ids, anchor_positions, block_keep_mask
@@ -431,12 +440,15 @@ class OnlineDFlashModel(nn.Module):
                 ),
             }
 
-        output_hidden = active_draft_model(
+        draft_forward_kwargs = dict(
             position_ids=full_position_ids,
             noise_embedding=noise_embedding,
             target_hidden=hidden_states,
             attention_mask=dflash_attn_mask,
         )
+        if visual_token_mask is not None:
+            draft_forward_kwargs["visual_token_mask"] = visual_token_mask
+        output_hidden = active_draft_model(**draft_forward_kwargs)
         return anchor_positions, block_keep_mask, output_hidden
 
     def _dflash_objective_chunk_terms(
@@ -498,6 +510,7 @@ class OnlineDFlashModel(nn.Module):
         hidden_states: torch.Tensor,
         loss_mask: torch.Tensor,
         position_ids: Optional[torch.Tensor] = None,
+        visual_token_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, object]]:
         """Parallel block-wise training forward pass; returns
         (loss, accuracy, metrics) — same shape as Domino's forward."""
@@ -513,6 +526,7 @@ class OnlineDFlashModel(nn.Module):
             hidden_states=hidden_states,
             loss_mask=loss_mask,
             position_ids=position_ids,
+            visual_token_mask=visual_token_mask,
         )
 
         # --- Labels: same-position prediction (position k predicts token anchor+k) ---

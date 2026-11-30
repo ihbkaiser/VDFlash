@@ -150,8 +150,17 @@ class _FakeDFlashModel(nn.Module):
     def __init__(self):
         super().__init__()
         self.w = nn.Parameter(torch.ones(1))
+        self.visual_token_mask = None
 
-    def forward(self, input_ids, hidden_states, loss_mask):
+    def forward(
+        self,
+        input_ids,
+        hidden_states,
+        loss_mask,
+        position_ids=None,
+        visual_token_mask=None,
+    ):
+        self.visual_token_mask = visual_token_mask
         # mirrors OnlineDFlashModel's (loss, accuracy, metrics) contract
         loss = (self.w * hidden_states.float().sum()).abs()
         acc = torch.tensor(0.5)
@@ -159,6 +168,26 @@ class _FakeDFlashModel(nn.Module):
 
 
 class TestDFlashSharesLifecycle(unittest.TestCase):
+    def test_dflash_strategy_forwards_optional_modality_mask(self):
+        model = _FakeDFlashModel()
+        strat = DFlashTrainStrategy(model)
+        visual_mask = torch.tensor([[False, True, False, False]])
+        batch = TrainBatch(
+            sample_ids=["s0"],
+            strategy="dflash",
+            tensors={
+                "input_ids": torch.zeros(1, 4, dtype=torch.long),
+                "hidden_states": torch.randn(1, 4, 8),
+                "loss_mask": torch.ones(1, 4, dtype=torch.long),
+                "visual_token_mask": visual_mask,
+            },
+            metadata={},
+        )
+
+        strat.forward_loss(batch)
+
+        self.assertIs(model.visual_token_mask, visual_mask)
+
     def test_dflash_strategy_plugs_into_trainer_core(self):
         model = _FakeDFlashModel()
         strat = DFlashTrainStrategy(model)

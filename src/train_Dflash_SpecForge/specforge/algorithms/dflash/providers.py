@@ -138,6 +138,74 @@ def resume_contract(config, draft_model, training_model):
         "dflash_loss_type": str(training_model.loss_type),
         "dflash_dpace_alpha": float(training_model.dpace_alpha),
     }
+    if (
+        isinstance(dflash_config, dict)
+        and dflash_config.get("conditioning_type") == "modality_specific"
+    ):
+        visual_layer_ids = tuple(
+            int(layer_id)
+            for layer_id in dflash_config.get("visual_target_layer_ids", ())
+        )
+        text_layer_ids = tuple(
+            int(layer_id)
+            for layer_id in dflash_config.get("text_target_layer_ids", ())
+        )
+        if text_layer_ids != target_layer_ids:
+            raise ValueError(
+                "DFlash modality-specific text layers must match target_layer_ids"
+            )
+        hidden_state_metadata.update(
+            {
+                "conditioning_type": "modality_specific",
+                "projector_type": dflash_config.get("projector_type"),
+                "visual_target_layer_ids": visual_layer_ids,
+                "text_target_layer_ids": text_layer_ids,
+                "feature_layout": "modality_specific_token_packed_v1",
+            }
+        )
+        cache_fingerprint = None
+        feature_root = getattr(
+            getattr(config, "data", None), "hidden_states_path", None
+        )
+        if feature_root:
+            from specforge.hidden_state import validate_modality_hidden_state_metadata
+
+            saved_metadata = validate_modality_hidden_state_metadata(
+                feature_root,
+                visual_target_layer_ids=visual_layer_ids,
+                text_target_layer_ids=text_layer_ids,
+                hidden_size=hidden_size,
+                expected_phase=phase or None,
+            )
+            cache_fingerprint = saved_metadata["cache_fingerprint"]
+            hidden_state_metadata.update(
+                {
+                    "target_model": saved_metadata.get("target_model"),
+                    "target_model_revision": saved_metadata.get(
+                        "target_model_revision"
+                    ),
+                    "manifest_sha256": saved_metadata.get("manifest_sha256"),
+                    "preprocessing_fingerprint": saved_metadata.get(
+                        "preprocessing_fingerprint"
+                    ),
+                    "processor_asset_fingerprint": saved_metadata.get(
+                        "processor_asset_fingerprint"
+                    ),
+                    "target_model_fingerprint": saved_metadata.get(
+                        "target_model_fingerprint"
+                    ),
+                }
+            )
+        hidden_state_metadata["cache_fingerprint"] = cache_fingerprint
+        contract.update(
+            {
+                "dflash_conditioning_type": "modality_specific",
+                "dflash_projector_type": dflash_config.get("projector_type"),
+                "dflash_visual_target_layer_ids": visual_layer_ids,
+                "dflash_text_target_layer_ids": text_layer_ids,
+                "dflash_cache_fingerprint": cache_fingerprint,
+            }
+        )
     if getattr(getattr(config, "training", None), "dflash_self_distill", False):
         contract.update(
             {

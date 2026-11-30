@@ -204,6 +204,25 @@ def _prepare_dflash_eager_mask(
     return additive_mask, valid_queries
 
 
+def _prepare_dflash_sdpa_mask(
+    attention_mask: Optional[torch.Tensor],
+    *,
+    query_length: int,
+) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Give fully masked padded queries a harmless self key for SDPA."""
+
+    if attention_mask is None or attention_mask.dtype != torch.bool:
+        return attention_mask, None
+
+    valid_queries = attention_mask.any(dim=-1, keepdim=True)
+    context_length = attention_mask.shape[-1] - query_length
+    query_indices = torch.arange(query_length, device=attention_mask.device)
+    key_indices = context_length + query_indices
+    safe_self = torch.zeros_like(attention_mask)
+    safe_self[..., query_indices, key_indices] = True
+    return attention_mask | (~valid_queries & safe_self), valid_queries
+
+
 class Qwen3DFlashAttention(nn.Module):
     """Multi-headed attention from 'Attention Is All You Need' paper"""
 
@@ -350,6 +369,11 @@ class Qwen3DFlashAttention(nn.Module):
                 )
             else:
                 attn_fn = ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
+                if self.config._attn_implementation == "sdpa":
+                    attention_mask, valid_queries = _prepare_dflash_sdpa_mask(
+                        attention_mask,
+                        query_length=q_len,
+                    )
             attn_output, attn_weights = attn_fn(
                 self,
                 q,
@@ -519,22 +543,59 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
             "target_layer_ids",
             build_target_layer_ids(config.num_target_layers, config.num_hidden_layers),
         )
+        self.conditioning_type = dflash_config.get("conditioning_type")
+        self.projector_type = dflash_config.get("projector_type", None)
+        self.visual_target_layer_ids: tuple[int, ...] = ()
+        self.text_target_layer_ids: tuple[int, ...] = tuple(self.target_layer_ids)
+        if self.conditioning_type == "modality_specific":
+            visual_ids = tuple(dflash_config.get("visual_target_layer_ids", ()))
+            text_ids = tuple(dflash_config.get("text_target_layer_ids", ()))
+            if len(visual_ids) != 5 or len(text_ids) != 5:
+                raise ValueError(
+                    "modality-specific DFlash requires five visual and five text target layers"
+                )
+            if any(not isinstance(value, int) or isinstance(value, bool) for value in (*visual_ids, *text_ids)):
+                raise ValueError("modality-specific target layer IDs must be integers")
+            if tuple(sorted(visual_ids)) != visual_ids or tuple(sorted(text_ids)) != text_ids:
+                raise ValueError("modality-specific target layer IDs must be ascending")
+            if set(visual_ids).intersection(text_ids):
+                raise ValueError("visual and text target layers must be disjoint")
+            if tuple(self.target_layer_ids) != text_ids:
+                raise ValueError("target_layer_ids must match text_target_layer_ids")
+            if any(
+                layer_id < 0 or layer_id + 1 >= int(config.num_target_layers)
+                for layer_id in (*visual_ids, *text_ids)
+            ):
+                raise ValueError("modality-specific target layer IDs exceed target depth")
+            if self.projector_type not in (
+                "shared_linear", "separate_linear", "direct_middle", "fixed_mean"
+            ):
+                raise ValueError(
+                    "modality-specific DFlash projector_type must be shared_linear, "
+                    "separate_linear, direct_middle, or fixed_mean"
+                )
+            self.visual_target_layer_ids = visual_ids
+            self.text_target_layer_ids = text_ids
         self.norm = kernels.make_rms_norm(config.hidden_size, config.rms_norm_eps)
         if dflash_config.get("position_encoding") == "qwen2_5_vl_mrope":
             self.rotary_emb = Qwen25VLMultiModalRotaryEmbedding(config, dflash_config)
         else:
             self.rotary_emb = Qwen3RotaryEmbedding(config)
-        self.fc = nn.Linear(
-            len(self.target_layer_ids) * config.hidden_size,
-            config.hidden_size,
-            bias=False,
-        )
+        feature_dim = len(self.target_layer_ids) * config.hidden_size
+        if self.conditioning_type == "modality_specific" and self.projector_type == "separate_linear":
+            self.visual_proj = nn.Linear(feature_dim, config.hidden_size, bias=False)
+            self.text_proj = nn.Linear(feature_dim, config.hidden_size, bias=False)
+        else:
+            self.fc = nn.Linear(
+                feature_dim,
+                config.hidden_size,
+                bias=False,
+            )
         self.hidden_norm = kernels.make_rms_norm(
             config.hidden_size, config.rms_norm_eps
         )
         self.block_size = config.block_size
         self.mask_token_id = dflash_config.get("mask_token_id", None)
-        self.projector_type = dflash_config.get("projector_type", None)
         self.pure_draft_prefix_len = dflash_config.get("pure_draft_prefix_len", 0)
         self.shift_label = dflash_config.get("shift_label", False)
         # Draft families can add checkpointed logits/confidence heads without
@@ -548,6 +609,103 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
 
     def _init_draft_head(self, config, dflash_config: dict) -> None:
         del config, dflash_config
+
+    def _project_target_hidden(
+        self,
+        target_hidden: torch.Tensor,
+        visual_token_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if (
+            self.conditioning_type != "modality_specific"
+            or self.projector_type == "shared_linear"
+        ):
+            return self.hidden_norm(self.fc(target_hidden))
+        if visual_token_mask is None:
+            raise ValueError(f"{self.projector_type} requires visual_token_mask")
+        if visual_token_mask.dtype != torch.bool:
+            raise ValueError("visual_token_mask must have boolean dtype")
+        if tuple(visual_token_mask.shape) != tuple(target_hidden.shape[:-1]):
+            raise ValueError(
+                "visual_token_mask must match target_hidden token dimensions: "
+                f"{tuple(visual_token_mask.shape)} != {tuple(target_hidden.shape[:-1])}"
+            )
+        hidden_size = self.config.hidden_size
+        num_visual_layers = len(self.visual_target_layer_ids)
+        feature_dim = num_visual_layers * hidden_size
+        if target_hidden.shape[-1] != feature_dim:
+            raise ValueError(
+                "target_hidden must contain five packed target layers: "
+                f"{target_hidden.shape[-1]} != {feature_dim}"
+            )
+
+        flat_hidden = target_hidden.reshape(-1, target_hidden.shape[-1])
+        flat_visual_mask = visual_token_mask.reshape(-1)
+        visual_indices = flat_visual_mask.nonzero(as_tuple=False).squeeze(-1)
+        text_indices = (~flat_visual_mask).nonzero(as_tuple=False).squeeze(-1)
+        visual_hidden = flat_hidden.index_select(0, visual_indices)
+        text_hidden = flat_hidden.index_select(0, text_indices)
+        if self.projector_type == "separate_linear":
+            visual_rows = self.visual_proj(visual_hidden)
+            text_rows = self.text_proj(text_hidden)
+        else:
+            visual_layers = visual_hidden.unflatten(-1, (num_visual_layers, hidden_size))
+            if self.projector_type == "direct_middle":
+                visual_rows = visual_layers[:, num_visual_layers // 2, :]
+            else:
+                visual_rows = visual_layers.mean(dim=1)
+            # Keep the Phase 1 FC state key for direct warm-start and fine-tuning.
+            text_rows = self.fc(text_hidden)
+            visual_rows = visual_rows.to(dtype=text_rows.dtype)
+        projected = text_rows.new_zeros(flat_hidden.shape[0], hidden_size)
+        projected = projected.index_copy(0, visual_indices, visual_rows)
+        projected = projected.index_copy(0, text_indices, text_rows)
+        projected = projected.reshape(*target_hidden.shape[:-1], hidden_size)
+        return self.hidden_norm(projected)
+
+    def _extract_target_context(
+        self,
+        hidden_states: list[torch.Tensor],
+        input_ids: torch.Tensor,
+        target: nn.Module,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        if self.conditioning_type != "modality_specific":
+            return extract_context_feature(hidden_states, self.target_layer_ids), None
+
+        visual_token_ids = set()
+        for config in (
+            getattr(target, "config", None),
+            getattr(getattr(target, "config", None), "text_config", None),
+        ):
+            if config is None:
+                continue
+            for name in (
+                "image_token_id",
+                "image_token_index",
+                "video_token_id",
+                "video_token_index",
+            ):
+                value = getattr(config, name, None)
+                if value is not None:
+                    visual_token_ids.add(int(value))
+        if not visual_token_ids:
+            raise ValueError(
+                "modality-specific inference requires image/video token IDs "
+                "on the target config"
+            )
+        visual_mask = torch.zeros_like(input_ids, dtype=torch.bool)
+        for token_id in visual_token_ids:
+            visual_mask |= input_ids.eq(token_id)
+        visual_hidden = extract_context_feature(
+            hidden_states,
+            list(self.visual_target_layer_ids),
+        )
+        text_hidden = extract_context_feature(
+            hidden_states,
+            list(self.text_target_layer_ids),
+        )
+        if visual_hidden.shape != text_hidden.shape:
+            raise ValueError("visual and text target hidden states have different shapes")
+        return torch.where(visual_mask.unsqueeze(-1), visual_hidden, text_hidden), visual_mask
 
     def apply_logits_head(
         self,
@@ -620,12 +778,16 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         attention_mask: Optional[object] = None,
         noise_embedding: Optional[torch.Tensor] = None,
         target_hidden: Optional[torch.Tensor] = None,
+        visual_token_mask: Optional[torch.Tensor] = None,
         past_key_values: Optional[Cache] = None,
         use_cache: bool = False,
         **kwargs,
     ) -> CausalLMOutputWithPast:
         hidden_states = noise_embedding
-        target_hidden = self.hidden_norm(self.fc(target_hidden))
+        target_hidden = self._project_target_hidden(
+            target_hidden,
+            visual_token_mask=visual_token_mask,
+        )
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
         for layer_type, layer in zip(self.layer_types, self.layers):
             layer_attention_mask = (
@@ -775,11 +937,10 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         )
 
         output_ids[:, :num_input_tokens] = input_ids
-        output_ids[:, num_input_tokens : num_input_tokens + 1] = sample(
-            output.logits[:, -1:, :], temperature
-        )
-        target_hidden = extract_context_feature(
-            output.hidden_states, self.target_layer_ids
+        target_hidden, target_hidden_visual_mask = self._extract_target_context(
+            output.hidden_states,
+            input_ids,
+            target,
         )
         target_prefill_timer = stop_device_timer(prefill_started)
         draft_prompt_positions = None
@@ -826,9 +987,11 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
                 context_keep_mask[0], as_tuple=False
             ).flatten()
             retained_context_count = int(draft_prompt_positions.numel())
-            target_visual_mask = torch.zeros_like(input_ids, dtype=torch.bool)
-            for token_id in visual_token_ids:
-                target_visual_mask |= input_ids == token_id
+            target_visual_mask = target_hidden_visual_mask
+            if target_visual_mask is None:
+                target_visual_mask = torch.zeros_like(input_ids, dtype=torch.bool)
+                for token_id in visual_token_ids:
+                    target_visual_mask |= input_ids == token_id
             visual_total = int(target_visual_mask.sum().item())
             visual_retained = int(
                 (target_visual_mask & context_keep_mask).sum().item()
@@ -843,18 +1006,34 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
             target_hidden = target_hidden.index_select(
                 1, draft_prompt_positions.to(target_hidden.device)
             )
+            if target_hidden_visual_mask is not None:
+                target_hidden_visual_mask = target_hidden_visual_mask.index_select(
+                    1, draft_prompt_positions.to(target_hidden_visual_mask.device)
+                )
             draft_prompt_positions = draft_prompt_positions.to(position_ids.device)
             synchronize_target_device()
             visual_selection_time = time.perf_counter() - selection_started
 
         # Decode stage
+        speculative_decode_started = start_device_timer()
+        output_ids[:, num_input_tokens : num_input_tokens + 1] = sample(
+            output.logits[:, -1:, :], temperature
+        )
+        prefill_emitted_stop = bool(
+            stop_token_ids
+            and any(
+                bool((output_ids[:, num_input_tokens] == stop_token_id).any().item())
+                for stop_token_id in stop_token_ids
+            )
+        )
         acceptance_lengths = []
         accepted_draft_lengths = []
         full_accepted_draft_lengths = []
         proposal_capacities = []
+        valid_acceptance_rounds = []
         target_hidden_position_start = None
         start = input_ids.shape[1]
-        while start < max_length:
+        while start < max_length and not prefill_emitted_stop:
             if max_length - start <= 1:
                 break
             round_start = start
@@ -867,6 +1046,7 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
                     -1, draft_prompt_positions
                 )
                 draft_context_hidden = target_hidden
+                draft_context_visual_mask = target_hidden_visual_mask
             elif draft_prompt_positions is not None:
                 context_start = int(target_hidden_position_start)
                 context_end = context_start + target_hidden.shape[1]
@@ -877,9 +1057,11 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
                     )
                 draft_context_positions = position_ids[..., context_start:context_end]
                 draft_context_hidden = target_hidden
+                draft_context_visual_mask = target_hidden_visual_mask
             else:
                 draft_context_positions = None
                 draft_context_hidden = target_hidden
+                draft_context_visual_mask = target_hidden_visual_mask
             if draft_context_positions is not None:
                 draft_position_ids = torch.cat(
                     (
@@ -896,6 +1078,7 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
             draft_started = start_device_timer()
             draft_hidden = self(
                 target_hidden=draft_context_hidden,
+                visual_token_mask=draft_context_visual_mask,
                 noise_embedding=noise_embedding,
                 position_ids=draft_position_ids,
                 past_key_values=past_key_values_draft,
@@ -946,21 +1129,55 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
             ]
             start += acceptance_length + 1
             past_key_values_target.crop(start)
-            target_hidden = extract_context_feature(
-                output.hidden_states, self.target_layer_ids
-            )[:, : acceptance_length + 1, :]
+            target_hidden, target_hidden_visual_mask = self._extract_target_context(
+                output.hidden_states,
+                block_output_ids,
+                target,
+            )
+            target_hidden = target_hidden[:, : acceptance_length + 1, :]
+            if target_hidden_visual_mask is not None:
+                target_hidden_visual_mask = target_hidden_visual_mask[
+                    :, : acceptance_length + 1
+                ]
             accepted_in_output = min(acceptance_length, proposal_capacity)
             bonus_fits = round_start + accepted_in_output + 1 < max_length
-            acceptance_lengths.append(accepted_in_output + int(bonus_fits))
+            round_output_end = min(round_start + acceptance_length + 2, max_length)
+            round_output = output_ids[0, round_start + 1 : round_output_end]
+            emitted_count = int(round_output.numel())
+            if stop_token_ids:
+                for offset, token_id in enumerate(round_output.tolist()):
+                    if token_id in stop_token_ids:
+                        emitted_count = offset + 1
+                        break
+            accepted_in_output = min(accepted_in_output, emitted_count)
+            effective_in_output = min(
+                accepted_in_output + int(bonus_fits), emitted_count
+            )
+            acceptance_lengths.append(effective_in_output)
             accepted_draft_lengths.append(accepted_in_output)
-            full_accepted_draft_lengths.append(acceptance_length)
+            full_accepted_draft_lengths.append(
+                min(acceptance_length, emitted_count)
+            )
             proposal_capacities.append(proposal_capacity)
+            emitted_round_tokens = round_output[:emitted_count].tolist()
+            round_emitted_stop = bool(stop_token_ids) and any(
+                token_id in stop_token_ids for token_id in emitted_round_tokens
+            )
+            round_reached_generation_limit = (
+                round_start + 1 + emitted_count >= max_length
+            )
+            valid_acceptance_rounds.append(
+                proposal_capacity == block_size - 1
+                and not round_emitted_stop
+                and not round_reached_generation_limit
+            )
             target_hidden_position_start = start - (acceptance_length + 1)
             if stop_token_ids is not None and any(
                 stop_token_id in output_ids[:, num_input_tokens:]
                 for stop_token_id in stop_token_ids
             ):
                 break
+        speculative_decode_timer = stop_device_timer(speculative_decode_started)
         output_ids = output_ids[:, :max_length]
         output_ids = output_ids[:, output_ids[0] != self.mask_token_id]
         if stop_token_ids is not None:
@@ -996,18 +1213,23 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
             if profile_timing
             else None
         )
+        speculative_decode_time = (
+            timer_seconds(speculative_decode_timer) if profile_timing else None
+        )
         self.last_speculative_metrics = {
             "rounds": len(accepted_draft_lengths),
             "accepted_draft_tokens_per_round": accepted_draft_lengths,
             "full_accepted_draft_tokens_per_round": full_accepted_draft_lengths,
             "proposal_capacity_per_round": proposal_capacities,
             "effective_tokens_per_round": acceptance_lengths,
+            "valid_acceptance_rounds": valid_acceptance_rounds,
             "tau_proposal": mean_accepted,
             "tau_effective": mean_effective,
             "target_prefill_time_s": target_prefill_time,
             "visual_selection_time_s": visual_selection_time,
             "draft_forward_time_s": draft_forward_time,
             "target_verifier_time_s": target_verifier_time,
+            "speculative_decode_time_s": speculative_decode_time,
             "speculative_total_time_s": (
                 time.perf_counter() - total_started if profile_timing else None
             ),

@@ -19,6 +19,7 @@ import sys
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 import torch
+from src.Dflash_sparrow.feature_layout import pack_modality_hidden_states
 from src.infer.text_metrics import score_pair
 from src.infer.qwen25vl_dflash_parallel import (
     build_qwen25vl_model_parallel_map,
@@ -351,12 +352,15 @@ def _verification_attention_mask(
 def _configured_token_ids(target: Any, names: tuple[str, ...]) -> set[int]:
     config = getattr(target, "config", None)
     token_ids: set[int] = set()
-    for name in names:
-        value = getattr(config, name, None)
-        if isinstance(value, (list, tuple, set)):
-            token_ids.update(int(item) for item in value)
-        elif value is not None:
-            token_ids.add(int(value))
+    for candidate in (config, getattr(config, "text_config", None)):
+        if candidate is None:
+            continue
+        for name in names:
+            value = getattr(candidate, name, None)
+            if isinstance(value, (list, tuple, set)):
+                token_ids.update(int(item) for item in value)
+            elif value is not None:
+                token_ids.add(int(value))
     return token_ids
 
 
@@ -721,6 +725,7 @@ class InstrumentedDFlashDecoder:
         self.context_budget = int(context_budget)
         self.attention_mid_layer = int(attention_mid_layer)
         self.attention_deep_layer = int(attention_deep_layer)
+        self._last_context_visual_mask: torch.Tensor | None = None
 
     def _decode_token_ids(self, token_ids: list[int]) -> str:
         if self.token_decoder is None:
@@ -747,7 +752,45 @@ class InstrumentedDFlashDecoder:
     ) -> tuple[Any, torch.Tensor]:
         """Run target forward while retaining only DFlash's selected layers."""
 
-        layer_ids = [int(value) for value in self.draft.target_layer_ids]
+        modality_specific = (
+            getattr(self.draft, "conditioning_type", None) == "modality_specific"
+        )
+        if modality_specific:
+            visual_layer_ids = [
+                int(value) for value in self.draft.visual_target_layer_ids
+            ]
+            text_layer_ids = [int(value) for value in self.draft.text_target_layer_ids]
+            layer_ids = list(dict.fromkeys((*visual_layer_ids, *text_layer_ids)))
+            input_ids = kwargs.get("input_ids")
+            if not torch.is_tensor(input_ids):
+                raise ValueError(
+                    "modality-specific target capture requires input_ids"
+                )
+            visual_token_ids = _configured_token_ids(
+                self.target,
+                (
+                    "image_token_id",
+                    "image_token_index",
+                    "video_token_id",
+                    "video_token_index",
+                ),
+            )
+            if not visual_token_ids:
+                raise ValueError(
+                    "modality-specific target capture requires image/video token IDs"
+                )
+            if input_ids.shape[0] != 1:
+                raise ValueError(
+                    "modality-specific target capture supports batch size one"
+                )
+            visual_mask = _visual_token_mask(input_ids, self.target).unsqueeze(0).to(
+                device=self.draft_device
+            )
+        else:
+            visual_layer_ids = []
+            text_layer_ids = []
+            visual_mask = None
+            layer_ids = [int(value) for value in self.draft.target_layer_ids]
         capture_kwargs = dict(kwargs)
         capture_kwargs["output_hidden_states"] = False
         try:
@@ -764,13 +807,38 @@ class InstrumentedDFlashDecoder:
             fallback_kwargs = dict(kwargs)
             fallback_kwargs["output_hidden_states"] = True
             output = self._target_forward(fallback_kwargs)
-            context = _extract_context_feature(
-                output.hidden_states,
-                layer_ids,
-                device=self.draft_device,
-            )
+            if modality_specific:
+                hidden_by_layer = {
+                    layer_id: output.hidden_states[layer_id + 1].to(
+                        device=self.draft_device
+                    )
+                    for layer_id in layer_ids
+                }
+                context = pack_modality_hidden_states(
+                    hidden_by_layer,
+                    visual_mask,
+                    visual_target_layer_ids=visual_layer_ids,
+                    text_target_layer_ids=text_layer_ids,
+                )
+            else:
+                context = _extract_context_feature(
+                    output.hidden_states,
+                    layer_ids,
+                    device=self.draft_device,
+                )
+            self._last_context_visual_mask = visual_mask
             return output, context
-        return output, _concat_captured_target_hidden(captured, layer_ids)
+        if modality_specific:
+            context = pack_modality_hidden_states(
+                captured,
+                visual_mask,
+                visual_target_layer_ids=visual_layer_ids,
+                text_target_layer_ids=text_layer_ids,
+            )
+        else:
+            context = _concat_captured_target_hidden(captured, layer_ids)
+        self._last_context_visual_mask = visual_mask
+        return output, context
 
     def _extend_positions(self, position_ids: torch.Tensor, total_length: int) -> torch.Tensor:
         return _extend_position_ids(position_ids, total_length, self.device)
@@ -1002,6 +1070,7 @@ class InstrumentedDFlashDecoder:
         )
         prefill_started = _now(self.device)
         target_output, target_hidden = self._target_forward_with_context(prefill_kwargs)
+        target_visual_mask = self._last_context_visual_mask
         target_hidden = process_context_features(target_hidden, prefill_kwargs)
         prefill_s = _now(self.device) - prefill_started
         target_calls = 1
@@ -1028,6 +1097,23 @@ class InstrumentedDFlashDecoder:
                     "with the same batch/feature dimensions and no longer sequence "
                     "dimension"
             )
+            if target_visual_mask is not None:
+                if transformed_hidden.shape[1] == target_visual_mask.shape[1]:
+                    pass
+                elif (
+                    prefill_target_context_keep_mask is not None
+                    and transformed_hidden.shape[1]
+                    == int(prefill_target_context_keep_mask.sum().item())
+                    and target_visual_mask.shape[1] == prompt_length
+                ):
+                    target_visual_mask = target_visual_mask[
+                        :, prefill_target_context_keep_mask.to(target_visual_mask.device)
+                    ]
+                else:
+                    raise ValueError(
+                        "prefill transform changed sequence length without a matching "
+                        "visual context keep mask"
+                    )
             target_hidden = transformed_hidden
         if cut_context:
             keep_count = int(prefill_target_context_keep_mask.sum().item())
@@ -1038,12 +1124,25 @@ class InstrumentedDFlashDecoder:
                 target_hidden = target_hidden[
                     :, prefill_target_context_keep_mask.to(target_hidden.device), :
                 ]
+                if target_visual_mask is not None:
+                    target_visual_mask = target_visual_mask[
+                        :, prefill_target_context_keep_mask.to(target_visual_mask.device)
+                    ]
             elif target_hidden.shape[1] != keep_count:
                 raise ValueError(
                     "cut target hidden length must equal the number of kept "
                     f"context positions (hidden_shape={tuple(target_hidden.shape)}, "
                     f"keep_count={keep_count}, prompt_length={prompt_length})"
                 )
+            elif target_visual_mask is not None:
+                if target_visual_mask.shape[1] == prompt_length:
+                    target_visual_mask = target_visual_mask[
+                        :, prefill_target_context_keep_mask.to(target_visual_mask.device)
+                    ]
+                elif target_visual_mask.shape[1] != keep_count:
+                    raise ValueError(
+                        "cut visual mask length must match the compact target context"
+                    )
         cut_prompt_positions = (
             all_positions[..., :prompt_length][..., prefill_target_context_keep_mask].to(
                 device=self.draft_device
@@ -1053,9 +1152,14 @@ class InstrumentedDFlashDecoder:
         )
         paired_cut_prompt_hidden = None
         paired_cut_prompt_positions = None
+        paired_cut_prompt_visual_mask = None
         paired_cut_generated_hidden: list[torch.Tensor] = []
+        paired_cut_generated_visual_masks: list[torch.Tensor] = []
         retention_replay_hidden_history = (
             target_hidden if retention_replay_sink is not None else None
+        )
+        retention_replay_visual_mask_history = (
+            target_visual_mask if retention_replay_sink is not None else None
         )
         retention_prefix_history = [-1, -1, -1]
         if distribution_capture:
@@ -1063,6 +1167,10 @@ class InstrumentedDFlashDecoder:
             paired_cut_prompt_hidden = target_hidden[
                 :, distribution_cut_keep_mask.to(target_hidden.device), :
             ]
+            if target_visual_mask is not None:
+                paired_cut_prompt_visual_mask = target_visual_mask[
+                    :, distribution_cut_keep_mask.to(target_visual_mask.device)
+                ]
             paired_cut_prompt_positions = all_positions[
                 ..., :prompt_length
             ][..., distribution_cut_keep_mask].to(device=self.draft_device)
@@ -1319,7 +1427,7 @@ class InstrumentedDFlashDecoder:
                     if attention is not None:
                         attention.context_keep_indices = selected_for_draft
             try:
-                draft_hidden = self.draft(
+                draft_forward_kwargs = dict(
                     target_hidden=target_hidden,
                     noise_embedding=noise_embedding,
                     position_ids=draft_position_ids,
@@ -1327,6 +1435,9 @@ class InstrumentedDFlashDecoder:
                     use_cache=draft_use_cache,
                     is_causal=False,
                 )
+                if target_visual_mask is not None:
+                    draft_forward_kwargs["visual_token_mask"] = target_visual_mask
+                draft_hidden = self.draft(**draft_forward_kwargs)
             finally:
                 if (
                     self.attention_selector is not None
@@ -1356,6 +1467,7 @@ class InstrumentedDFlashDecoder:
                 if retention_replay_sink is not None:
                     assert adaptive_visual_tensor is not None
                     assert retention_replay_hidden_history is not None
+                    assert retention_replay_visual_mask_history is None or target_visual_mask is not None
                     assert retention_replay_feature is not None
                     assert retention_replay_side is not None
                     retention_candidate_predictions[1.0] = (
@@ -1380,6 +1492,16 @@ class InstrumentedDFlashDecoder:
                         candidate_context_positions = all_positions[
                             ..., :replay_context_length
                         ].to(device=self.draft_device).index_select(-1, context_indices)
+                        candidate_context_visual_mask = (
+                            retention_replay_visual_mask_history.index_select(
+                                1,
+                                context_indices.to(
+                                    device=retention_replay_visual_mask_history.device
+                                ),
+                            )
+                            if retention_replay_visual_mask_history is not None
+                            else None
+                        )
                         candidate_positions = torch.cat(
                             (
                                 candidate_context_positions,
@@ -1388,7 +1510,7 @@ class InstrumentedDFlashDecoder:
                             dim=-1,
                         )
                         candidate_started = _now(self.draft_device)
-                        candidate_hidden = self.draft(
+                        candidate_kwargs = dict(
                             target_hidden=candidate_hidden_context,
                             noise_embedding=noise_embedding,
                             position_ids=candidate_positions,
@@ -1396,6 +1518,11 @@ class InstrumentedDFlashDecoder:
                             use_cache=False,
                             is_causal=False,
                         )
+                        if candidate_context_visual_mask is not None:
+                            candidate_kwargs[
+                                "visual_token_mask"
+                            ] = candidate_context_visual_mask
+                        candidate_hidden = self.draft(**candidate_kwargs)
                         candidate_logits = self.draft._compute_draft_logits(
                             self.target,
                             candidate_hidden.to(device=target_lm_head_device),
@@ -1425,7 +1552,17 @@ class InstrumentedDFlashDecoder:
                     ],
                     dim=-1,
                 )
-                cut_draft_hidden = self.draft(
+                cut_visual_parts = [paired_cut_prompt_visual_mask]
+                if paired_cut_prompt_visual_mask is not None:
+                    cut_visual_parts.extend(paired_cut_generated_visual_masks)
+                    cut_visual_mask = (
+                        torch.cat(cut_visual_parts, dim=1)
+                        if len(cut_visual_parts) > 1
+                        else paired_cut_prompt_visual_mask
+                    )
+                else:
+                    cut_visual_mask = None
+                cut_draft_kwargs = dict(
                     target_hidden=cut_target_hidden,
                     noise_embedding=noise_embedding,
                     position_ids=cut_positions,
@@ -1433,6 +1570,9 @@ class InstrumentedDFlashDecoder:
                     use_cache=False,
                     is_causal=False,
                 )
+                if cut_visual_mask is not None:
+                    cut_draft_kwargs["visual_token_mask"] = cut_visual_mask
+                cut_draft_hidden = self.draft(**cut_draft_kwargs)
                 cut_logits = self.draft._compute_draft_logits(
                     self.target,
                     cut_draft_hidden.to(device=target_lm_head_device),
@@ -1557,6 +1697,7 @@ class InstrumentedDFlashDecoder:
                 # greedy trajectory, including their numerical execution shape.
                 token_logits = []
                 token_hidden = []
+                token_visual_masks = []
                 for token_index in range(block_output_ids.shape[1]):
                     step_kwargs = dict(verify_kwargs)
                     step_kwargs["input_ids"] = verification_input_ids[:, token_index : token_index + 1]
@@ -1566,10 +1707,13 @@ class InstrumentedDFlashDecoder:
                         :, : verify_past_length + token_index + 1
                     ]
                     step_kwargs["past_key_values"] = target_cache
+                    self._last_context_visual_mask = None
                     target_output, step_hidden = self._target_forward_with_context(step_kwargs)
                     target_cache = target_output.past_key_values
                     token_logits.append(target_output.logits)
                     token_hidden.append(step_hidden)
+                    if self._last_context_visual_mask is not None:
+                        token_visual_masks.append(self._last_context_visual_mask)
                     if (
                         sequential_target_verify
                         and not distribution_capture
@@ -1582,19 +1726,26 @@ class InstrumentedDFlashDecoder:
                         break
                 target_output.logits = torch.cat(token_logits, dim=1)
                 new_target_hidden = torch.cat(token_hidden, dim=1)
+                new_target_visual_mask = (
+                    torch.cat(token_visual_masks, dim=1) if token_visual_masks else None
+                )
             elif self.attention_selector is None:
+                self._last_context_visual_mask = None
                 target_output, new_target_hidden = self._target_forward_with_context(
                     verify_kwargs
                 )
+                new_target_visual_mask = self._last_context_visual_mask
             else:
                 with _capture_target_verification_queries(
                     self.target,
                     [self.attention_mid_layer, self.attention_deep_layer],
                     device=self.device,
                 ) as verification_queries:
+                    self._last_context_visual_mask = None
                     target_output, new_target_hidden = self._target_forward_with_context(
                         verify_kwargs
                     )
+                    new_target_visual_mask = self._last_context_visual_mask
             context_kwargs = verify_kwargs
             if sequential_verify and new_target_hidden.shape[1] != block_output_ids.shape[1]:
                 context_kwargs = dict(verify_kwargs)
@@ -1763,19 +1914,45 @@ class InstrumentedDFlashDecoder:
             start += emitted
             _crop_cache(target_cache, start)
             new_target_hidden = new_target_hidden[:, :emitted, :]
+            if new_target_visual_mask is not None:
+                new_target_visual_mask = new_target_visual_mask[:, :emitted]
             if retention_replay_sink is not None:
                 assert retention_replay_hidden_history is not None
                 retention_replay_hidden_history = torch.cat(
                     (retention_replay_hidden_history, new_target_hidden), dim=1
                 )
+                if retention_replay_visual_mask_history is not None:
+                    if new_target_visual_mask is None:
+                        raise RuntimeError(
+                            "modality-specific target capture lost its visual mask"
+                        )
+                    retention_replay_visual_mask_history = torch.cat(
+                        (retention_replay_visual_mask_history, new_target_visual_mask),
+                        dim=1,
+                    )
             if cut_context:
                 target_hidden = torch.cat([target_hidden, new_target_hidden], dim=1)
+                if target_visual_mask is not None:
+                    if new_target_visual_mask is None:
+                        raise RuntimeError(
+                            "modality-specific target capture lost its visual mask"
+                        )
+                    target_visual_mask = torch.cat(
+                        [target_visual_mask, new_target_visual_mask], dim=1
+                    )
                 cut_target_key_entries.extend(emitted_key_entries)
             else:
                 target_hidden = new_target_hidden
+                target_visual_mask = new_target_visual_mask
                 pending_target_key_entries = emitted_key_entries
             if distribution_capture:
                 paired_cut_generated_hidden.append(new_target_hidden)
+                if paired_cut_prompt_visual_mask is not None:
+                    if new_target_visual_mask is None:
+                        raise RuntimeError(
+                            "modality-specific target capture lost its visual mask"
+                        )
+                    paired_cut_generated_visual_masks.append(new_target_visual_mask)
             selection_metadata = {
                 "method": self.attention_selector
                 or (adaptive_route["method"] if adaptive_route is not None else "dense"),
@@ -2550,6 +2727,7 @@ def _load_draft(
     *,
     device: torch.device,
     dtype: torch.dtype,
+    return_state: bool = False,
 ):
     _ensure_specforge_importable()
     from specforge.export.checkpoint_io import materialize_draft, resolve_training_state
@@ -2557,10 +2735,12 @@ def _load_draft(
     started = _now(device)
     state = resolve_training_state(str(checkpoint))
     draft = materialize_draft(state, str(config_path))
-    del state
     gc.collect()
     draft.to(device=device, dtype=dtype).eval()
     load_s = _now(device) - started
+    if return_state:
+        return draft, load_s, state
+    del state
     return draft, load_s
 
 

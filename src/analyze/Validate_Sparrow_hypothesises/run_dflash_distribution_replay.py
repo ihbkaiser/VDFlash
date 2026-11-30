@@ -28,6 +28,7 @@ from src.analyze.Validate_Sparrow_hypothesises.run_dflash_experiments import (
 )
 from src.analyze.Validate_Sparrow_hypothesises.video_compat import configure_video_reader
 from src.infer.qwen25vl_dflash_compare import (
+    _ensure_specforge_importable,
     _load_draft,
     _load_target,
     _resolve_dtype,
@@ -48,6 +49,31 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _checkpoint_sha256(path: Path) -> str:
+    """Hash the exact training-state file the draft loader will consume."""
+
+    return _sha256(_resolve_checkpoint_state(path))
+
+
+def _resolve_checkpoint_state(path: Path) -> Path:
+    """Resolve mutable checkpoint aliases once to an immutable state-file path."""
+
+    _ensure_specforge_importable()
+    from specforge.export.checkpoint_io import resolve_training_state_path
+
+    return Path(resolve_training_state_path(str(path)))
+
+
+def _normalize_optional_revision(value: Any) -> str | None:
+    """Normalize an omitted or empty local model revision to ``None``."""
+
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("target_model_revision must be a string or null")
+    return value.strip() or None
 
 
 def _path_inventory_fingerprint(path: Path) -> dict[str, Any]:
@@ -88,6 +114,120 @@ def _source_fingerprints(repo_root: Path) -> dict[str, str]:
         "src/train_Dflash_SpecForge/specforge/modeling/draft/dflash.py",
     )
     return {name: _sha256(repo_root / name) for name in relative_paths}
+
+
+def _validate_draft_layer_contract(
+    draft: Any,
+    config_path: Path,
+    *,
+    checkpoint_state: dict[str, Any] | None = None,
+    expected_target_model_revision: str | None = None,
+    expected_target_model_fingerprint: str | None = None,
+) -> dict[str, Any]:
+    """Verify the loaded drafter implements the ordered config feature layout."""
+
+    payload = json.loads(config_path.read_text(encoding="utf-8"))
+    method = payload.get("dflash_config") or {}
+    conditioning_type = method.get("conditioning_type")
+    projector_type = method.get("projector_type")
+    expected_text = [
+        int(value)
+        for value in method.get(
+            "text_target_layer_ids", method.get("target_layer_ids", ())
+        )
+    ]
+    actual_target = [int(value) for value in getattr(draft, "target_layer_ids", ())]
+    if not expected_text:
+        raise ValueError(f"draft config has no target_layer_ids: {config_path}")
+    if actual_target != expected_text:
+        raise ValueError(
+            "loaded draft target_layer_ids do not match config: "
+            f"config={expected_text}, checkpoint={actual_target}"
+        )
+
+    contract: dict[str, Any] = {
+        "conditioning_type": conditioning_type,
+        "projector_type": projector_type,
+        "target_layer_ids": expected_text,
+    }
+    if conditioning_type == "modality_specific":
+        expected_visual = [int(value) for value in method.get("visual_target_layer_ids", ())]
+        actual_visual = [
+            int(value) for value in getattr(draft, "visual_target_layer_ids", ())
+        ]
+        actual_text = [
+            int(value) for value in getattr(draft, "text_target_layer_ids", ())
+        ]
+        if actual_text != expected_text:
+            raise ValueError(
+                "loaded draft text_target_layer_ids do not match config: "
+                f"config={expected_text}, checkpoint={actual_text}"
+            )
+        if actual_visual != expected_visual:
+            raise ValueError(
+                "loaded draft visual_target_layer_ids do not match config: "
+                f"config={expected_visual}, checkpoint={actual_visual}"
+            )
+        if getattr(draft, "conditioning_type", None) != conditioning_type:
+            raise ValueError("loaded draft conditioning_type does not match config")
+        if getattr(draft, "projector_type", None) != projector_type:
+            raise ValueError("loaded draft projector_type does not match config")
+        if checkpoint_state is not None:
+            saved_metadata = checkpoint_state.get("dflash_hidden_state_metadata")
+            if not isinstance(saved_metadata, dict):
+                raise ValueError(
+                    "checkpoint has no mixed DFlash hidden-state metadata"
+                )
+            if (
+                expected_target_model_revision is not None
+                and saved_metadata.get("target_model_revision")
+                != expected_target_model_revision
+            ):
+                raise ValueError(
+                    "checkpoint target_model_revision does not match requested "
+                    f"revision: checkpoint={saved_metadata.get('target_model_revision')!r}, "
+                    f"requested={expected_target_model_revision!r}"
+                )
+            if (
+                expected_target_model_fingerprint is not None
+                and saved_metadata.get("target_model_fingerprint")
+                != expected_target_model_fingerprint
+            ):
+                raise ValueError(
+                    "checkpoint target_model_fingerprint does not match the loaded "
+                    f"target: checkpoint={saved_metadata.get('target_model_fingerprint')!r}, "
+                    f"target={expected_target_model_fingerprint!r}"
+                )
+            expected_metadata = {
+                "conditioning_type": conditioning_type,
+                "projector_type": projector_type,
+                "target_layer_ids": expected_text,
+                "text_target_layer_ids": expected_text,
+                "visual_target_layer_ids": expected_visual,
+                "feature_layout": "modality_specific_token_packed_v1",
+            }
+            for key, expected in expected_metadata.items():
+                saved = saved_metadata.get(key)
+                if isinstance(saved, tuple):
+                    saved = list(saved)
+                if saved != expected:
+                    raise ValueError(
+                        "checkpoint mixed hidden-state metadata mismatch for "
+                        f"{key}: saved={saved!r}, config={expected!r}"
+                    )
+            expected_block_size = payload.get("block_size")
+            if (
+                expected_block_size is not None
+                and checkpoint_state.get("dflash_block_size") != expected_block_size
+            ):
+                raise ValueError(
+                    "checkpoint DFlash block_size does not match config: "
+                    f"checkpoint={checkpoint_state.get('dflash_block_size')!r}, "
+                    f"config={expected_block_size!r}"
+                )
+        contract["visual_target_layer_ids"] = expected_visual
+        contract["text_target_layer_ids"] = expected_text
+    return contract
 
 
 def _read_cohort(path: Path) -> list[str]:
@@ -500,7 +640,9 @@ def _load_config(path: Path) -> argparse.Namespace:
         cohort_selection=resolve_config_path("cohort_selection"),
         target_model=str(payload["target_model"]),
         target_model_path=resolve_config_path("target_model"),
-        target_model_revision=str(payload.get("target_model_revision", "")),
+        target_model_revision=_normalize_optional_revision(
+            payload.get("target_model_revision")
+        ),
         checkpoint_root=checkpoint_root or checkpoint_path.parent,
         checkpoint_name=checkpoint_name,
         checkpoint=checkpoint_path,
@@ -530,6 +672,10 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
     for path in (args.video_root, args.checkpoint, args.target_model_path):
         if not path.exists():
             raise FileNotFoundError(path)
+    requested_checkpoint = args.checkpoint
+    args.checkpoint = _resolve_checkpoint_state(requested_checkpoint)
+    if not args.checkpoint.is_file():
+        raise FileNotFoundError(args.checkpoint)
 
     configure_video_reader(args.video_reader)
     device = torch.device(args.device)
@@ -563,7 +709,8 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
         "schema_version": 1,
         "run_id": args.run_id,
         "checkpoint_name": args.checkpoint_name,
-        "checkpoint": str(args.checkpoint),
+        "checkpoint": str(requested_checkpoint),
+        "resolved_checkpoint_state": str(args.checkpoint),
         "draft_config": str(args.draft_config),
         "manifest": str(args.manifest),
         "manifest_sha256": _sha256(args.manifest),
@@ -618,22 +765,27 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
         attention=args.target_attention,
         device_map="cuda",
     )
-    draft, draft_load_s = _load_draft(
+    draft, draft_load_s, checkpoint_state = _load_draft(
         str(args.checkpoint),
         str(args.draft_config),
         device=device,
         dtype=dtype,
+        return_state=True,
     )
-    expected_target_layers = (1, 9, 17, 25, 33)
-    actual_target_layers = tuple(
-        int(value) for value in getattr(draft, "target_layer_ids", ())
+    _ensure_specforge_importable()
+    from specforge.hidden_state import target_model_fingerprint
+
+    draft_layer_contract = _validate_draft_layer_contract(
+        draft,
+        args.draft_config,
+        checkpoint_state=checkpoint_state,
+        expected_target_model_revision=args.target_model_revision,
+        expected_target_model_fingerprint=target_model_fingerprint(
+            args.target_model_path
+        ),
     )
-    if actual_target_layers != expected_target_layers:
-        raise ValueError(
-            "this distribution replay uses the balanced target-layer selection "
-            f"{expected_target_layers}, got {actual_target_layers} from "
-            f"{args.draft_config}"
-        )
+    del checkpoint_state
+    gc.collect()
     draft.config._attn_implementation = args.draft_attention
     checkpoint_fingerprint = _path_inventory_fingerprint(args.checkpoint)
     target_fingerprint = _path_inventory_fingerprint(args.target_model_path)
@@ -642,6 +794,7 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
         {
             "target_load_s": target_load_s,
             "draft_load_s": draft_load_s,
+            "draft_layer_contract": draft_layer_contract,
             "checkpoint_fingerprint": checkpoint_fingerprint,
             "target_model_fingerprint": target_fingerprint,
             "gpu_name": torch.cuda.get_device_name(device),

@@ -165,6 +165,83 @@ class TestLegacyVocabMappingCompatibility(unittest.TestCase):
             )
 
 
+class TestSparrowCheckpointContract(unittest.TestCase):
+    def test_materialize_rejects_checkpoint_metadata_with_wrong_visual_layers(self):
+        from specforge.export.checkpoint_io import materialize_draft
+
+        config_path = (
+            os.path.abspath(
+                os.path.join(
+                    os.path.dirname(__file__),
+                    "..",
+                    "..",
+                    "..",
+                    "..",
+                    "src",
+                    "Dflash_sparrow",
+                    "configs",
+                    "qwen2.5-vl-7b-sparrow-v2.json",
+                )
+            )
+        )
+        state = {
+            "draft_state_dict": {},
+            "dflash_block_size": 16,
+            "dflash_hidden_state_metadata": {
+                "conditioning_type": "modality_specific",
+                "projector_type": "separate_linear",
+                "target_layer_ids": [18, 20, 22, 24, 26],
+                "text_target_layer_ids": [18, 20, 22, 24, 26],
+                "visual_target_layer_ids": [9, 11, 13, 15, 16],
+                "feature_layout": "modality_specific_token_packed_v1",
+            },
+        }
+
+        with self.assertRaisesRegex(ValueError, "visual_target_layer_ids"):
+            materialize_draft(state, config_path)
+
+        matching_metadata = dict(state["dflash_hidden_state_metadata"])
+        matching_metadata["visual_target_layer_ids"] = [9, 11, 13, 15, 17]
+        matching_metadata["target_model_revision"] = "revision-a"
+        matching_state = {
+            **state,
+            "dflash_hidden_state_metadata": matching_metadata,
+            "specforge_model_provenance": (("target_revision", "revision-a"),),
+        }
+        with self.assertRaisesRegex(ValueError, "target_model_revision mismatch"):
+            materialize_draft(
+                matching_state,
+                config_path,
+                target_model_revision="revision-b",
+            )
+
+        from specforge.training.provenance import model_source_identity
+
+        with tempfile.TemporaryDirectory() as directory:
+            source_target = os.path.join(directory, "source-target")
+            current_target = os.path.join(directory, "current-target")
+            os.makedirs(source_target)
+            os.makedirs(current_target)
+            with open(os.path.join(source_target, "config.json"), "w") as handle:
+                handle.write("{}")
+            with open(os.path.join(current_target, "config.json"), "w") as handle:
+                handle.write("{}")
+            source_identity = model_source_identity(source_target)
+            path_mismatch_state = {
+                **matching_state,
+                "specforge_model_provenance": (
+                    ("target_model", source_identity),
+                    ("target_revision", "revision-a"),
+                ),
+            }
+
+            with self.assertRaisesRegex(ValueError, "target model identity mismatch"):
+                materialize_draft(
+                    path_mismatch_state,
+                    config_path,
+                    target_model_path=current_target,
+                )
+
 @unittest.skipUnless(CUDA, "export round-trip requires CUDA")
 class TestExporters(unittest.TestCase):
     @classmethod

@@ -7,8 +7,10 @@ import argparse
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 import gzip
+import hashlib
 import json
 import os
+import sys
 import threading
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -19,7 +21,17 @@ from tqdm.auto import tqdm
 
 from specforge.distributed import destroy_distributed, get_dp_group, init_distributed
 from specforge.offline_capture import load_offline_capture
-from specforge.qwen25vl import prepare_training_example
+from specforge.qwen25vl import prepare_training_example, safe_image_path
+
+_REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
+if str(_REPOSITORY_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPOSITORY_ROOT))
+
+from src.Dflash_sparrow.feature_layout import (
+    validate_sparrow_v2_config,
+    visual_token_ids_from_config,
+    visual_token_mask_from_input_ids,
+)
 
 
 def _load_jsonl(path: str | os.PathLike[str]) -> list[dict[str, Any]]:
@@ -50,6 +62,36 @@ def _save_record(path: Path, record: dict[str, torch.Tensor], compress: bool) ->
         temporary.unlink(missing_ok=True)
 
 
+def _raw10_feature_payload(
+    captured_hidden_states: torch.Tensor,
+    visual_token_mask: torch.Tensor,
+    *,
+    capture_layer_ids: list[int],
+    feature_layout,
+) -> dict[str, torch.Tensor]:
+    """Keep the complete ordered ten-layer capture for CPU-side repacking."""
+
+    if tuple(capture_layer_ids) != feature_layout.capture_layer_ids:
+        raise ValueError("capture_layer_ids do not match the resolved Sparrow layout")
+    if captured_hidden_states.dtype != torch.bfloat16:
+        raise ValueError("raw10 hidden states must use bfloat16 storage")
+    if captured_hidden_states.ndim != 2:
+        raise ValueError("raw10 hidden states must have shape [sequence, channels]")
+    if captured_hidden_states.shape[-1] != feature_layout.capture_dim:
+        raise ValueError(
+            "raw10 hidden width does not match capture layer IDs: "
+            f"{captured_hidden_states.shape[-1]} != {feature_layout.capture_dim}"
+        )
+    if not torch.is_tensor(visual_token_mask) or visual_token_mask.dtype != torch.bool:
+        raise ValueError("visual_token_mask must have boolean dtype")
+    if tuple(visual_token_mask.shape) != tuple(captured_hidden_states.shape[:-1]):
+        raise ValueError("visual_token_mask length must match raw10 hidden states")
+    return {
+        "hidden_states": captured_hidden_states.cpu().contiguous(),
+        "visual_token_mask": visual_token_mask.cpu().contiguous(),
+    }
+
+
 def _output_path(root: Path, index: int, compress: bool) -> Path:
     group_start = (index // 2000) * 2000
     suffix = ".ckpt.gz" if compress else ".ckpt"
@@ -68,7 +110,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--image-min-pixels", type=int, default=200704)
     parser.add_argument("--image-max-pixels", type=int, default=200704)
     parser.add_argument("--expected-records", type=int, default=68000)
-    parser.add_argument("--tp-size", type=int, default=1)
+    parser.add_argument(
+        "--tp-size",
+        type=int,
+        default=1,
+        help="must be 1; use data parallel ranks to scale cache capture",
+    )
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--num-preprocess-workers", type=int, default=4)
     parser.add_argument("--preprocess-queue-size", type=int, default=32)
@@ -123,6 +170,117 @@ def _offline_capture_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     return kwargs
 
 
+def _resolve_capture_layer_ids(
+    draft_config: dict[str, Any], *, strategy: str
+) -> tuple[list[int], Any | None]:
+    if strategy != "dflash":
+        return [0], None
+    method = draft_config.get("dflash_config") or {}
+    if method.get("conditioning_type") == "modality_specific":
+        layout = validate_sparrow_v2_config(draft_config)
+        return list(layout.capture_layer_ids), layout
+    return list(method.get("target_layer_ids", ())), None
+
+
+def _file_sha256(path: str | os.PathLike[str]) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _preprocessing_fingerprint(
+    args: argparse.Namespace,
+    processor: Any,
+    target_config: Any,
+    *,
+    processor_assets_fingerprint: str | None = None,
+    image_source_fingerprint: str | None = None,
+) -> str:
+    from specforge.hidden_state import processor_asset_fingerprint
+
+    if processor_assets_fingerprint is None:
+        processor_assets_fingerprint = processor_asset_fingerprint(
+            args.target_model_path
+        )
+    payload = {
+        "max_length": int(args.max_length),
+        "image_min_pixels": int(args.image_min_pixels),
+        "image_max_pixels": int(args.image_max_pixels),
+        "processor_class": type(processor).__qualname__,
+        "tokenizer_class": type(processor.tokenizer).__qualname__,
+        "target_model_revision": getattr(target_config, "_commit_hash", None),
+        "processor_asset_fingerprint": processor_assets_fingerprint,
+        "image_source_fingerprint": image_source_fingerprint,
+        "image_token_id": getattr(target_config, "image_token_id", None),
+        "video_token_id": getattr(target_config, "video_token_id", None),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _image_source_fingerprint(
+    records: list[dict[str, Any]],
+    image_root: str | os.PathLike[str],
+) -> str:
+    """Hash the referenced image contents so same-name replacements invalidate cache."""
+
+    image_digests: dict[str, str] = {}
+    for record in records:
+        relative_path = record.get("image")
+        if not isinstance(relative_path, str) or not relative_path:
+            raise ValueError("each raw10 manifest record must name an image")
+        if relative_path not in image_digests:
+            image_digests[relative_path] = _file_sha256(
+                safe_image_path(image_root, relative_path)
+            )
+    encoded = json.dumps(
+        list(image_digests.items()), separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _clear_capture_rows(output_root: Path) -> None:
+    """Remove feature rows and completion state before changing cache provenance."""
+
+    row_paths = set(output_root.rglob("*.ckpt")) | set(output_root.rglob("*.ckpt.gz"))
+    for row_path in row_paths:
+        row_path.unlink()
+    (output_root / "capture_complete.json").unlink(missing_ok=True)
+
+
+def _validate_capture_compression_mode(
+    output_root: Path,
+    *,
+    compress: bool,
+    overwrite: bool,
+) -> bool:
+    """Reject a resume that would mix compressed and plain feature rows.
+
+    Returns whether an explicit overwrite must clear rows before capture. This
+    check is read-only so every distributed rank can perform it before joining
+    the process group.
+    """
+
+    if not output_root.is_dir():
+        return False
+    conflicting_suffix = ".ckpt" if compress else ".ckpt.gz"
+    conflicting_rows = sorted(
+        path
+        for path in output_root.rglob(f"data_*{conflicting_suffix}")
+        if path.is_file()
+    )
+    if not conflicting_rows:
+        return False
+    if not overwrite:
+        raise ValueError(
+            "existing feature rows use a different compression mode; resume with "
+            "the original --compress setting or pass --overwrite to rebuild the cache"
+        )
+    return True
+
+
 def _write_capture_metadata_if_required(
     *,
     output_root: Path,
@@ -131,21 +289,43 @@ def _write_capture_metadata_if_required(
     target_config: Any,
     phase: str,
     target_model_path: str,
+    draft_config: dict[str, Any] | None = None,
+    manifest_sha256: str | None = None,
+    preprocessing_fingerprint: str | None = None,
+    processor_assets_fingerprint: str | None = None,
+    max_length: int | None = None,
+    overwrite: bool = False,
 ) -> Path | None:
-    """Write five-layer provenance only for DFlash feature caches."""
+    """Initialize DFlash cache provenance before any feature record is written."""
 
     if strategy != "dflash":
         return None
 
     from specforge.hidden_state import (
+        HIDDEN_STATE_METADATA_FILENAME,
+        build_raw10_hidden_state_metadata,
         build_hidden_state_metadata,
+        target_model_fingerprint,
         write_hidden_state_metadata,
     )
 
     text_config = getattr(target_config, "text_config", target_config)
-    return write_hidden_state_metadata(
-        output_root,
-        build_hidden_state_metadata(
+    method = (draft_config or {}).get("dflash_config") or {}
+    if method.get("conditioning_type") == "modality_specific":
+        metadata = build_raw10_hidden_state_metadata(
+            capture_layer_ids=layer_ids,
+            hidden_size=int(text_config.hidden_size),
+            phase=phase,
+            target_model=target_model_path,
+            target_model_revision=getattr(target_config, "_commit_hash", None),
+            manifest_sha256=manifest_sha256,
+            preprocessing_fingerprint=preprocessing_fingerprint,
+            processor_asset_fingerprint=processor_assets_fingerprint,
+            max_length=max_length,
+            dtype="bfloat16",
+        )
+    else:
+        metadata = build_hidden_state_metadata(
             target_layer_ids=layer_ids,
             hidden_size=int(text_config.hidden_size),
             phase=phase,
@@ -160,8 +340,95 @@ def _write_capture_metadata_if_required(
             ),
             layer_indexing="qwen25vl_hf_decoder_zero_based",
             expected_count=5,
-        ),
+        )
+        metadata["target_model_fingerprint"] = target_model_fingerprint(target_model_path)
+
+    metadata_path = output_root / HIDDEN_STATE_METADATA_FILENAME
+    existing = None
+    if metadata_path.exists():
+        try:
+            existing = json.loads(metadata_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            if not overwrite:
+                raise
+        if existing == metadata and not overwrite:
+            return metadata_path
+        if (
+            not overwrite
+            and method.get("conditioning_type") != "modality_specific"
+            and isinstance(existing, dict)
+            and "target_model_fingerprint" not in existing
+            and existing == {
+                key: value for key, value in metadata.items()
+                if key != "target_model_fingerprint"
+            }
+        ):
+            # A legacy cache only recorded the target path. Preserve that contract.
+            return metadata_path
+        if existing != metadata and not overwrite:
+            raise ValueError(
+                "existing hidden-state metadata differs from the requested capture; "
+                "use a new cache root or explicitly overwrite it"
+            )
+    elif not overwrite:
+        existing_records = list(output_root.glob("rows_*/data_*.ckpt*"))
+        if existing_records:
+            raise ValueError(
+                "partial feature records exist without capture metadata; "
+                "use a new cache root or explicitly overwrite the cache"
+            )
+    if overwrite and existing != metadata:
+        _clear_capture_rows(output_root)
+    return write_hidden_state_metadata(output_root, metadata)
+
+
+def _validate_raw10_capture_file(
+    path: Path,
+    *,
+    capture_layer_ids: list[int],
+    hidden_size: int,
+) -> None:
+    from specforge.hidden_state import validate_raw10_hidden_state_record
+    from specforge.runtime.data_plane.feature_store import (
+        load_feature_file,
+        validate_feature_file_envelope,
     )
+
+    try:
+        if not os.fspath(path).endswith(".gz"):
+            validate_feature_file_envelope(path)
+        record = load_feature_file(os.fspath(path))
+        validate_raw10_hidden_state_record(
+            record,
+            capture_layer_ids=capture_layer_ids,
+            hidden_size=hidden_size,
+        )
+    except Exception as exc:
+        raise ValueError(f"invalid raw10 capture record {path}: {exc}") from exc
+
+
+def _write_capture_completion(
+    output_root: Path,
+    *,
+    manifest_sha256: str,
+    record_count: int,
+    cache_fingerprint: str | None,
+) -> Path:
+    payload = {
+        "manifest_sha256": manifest_sha256,
+        "record_count": int(record_count),
+        "cache_fingerprint": cache_fingerprint,
+    }
+    path = output_root / "capture_complete.json"
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return path
 
 
 def _collate_prepared(
@@ -226,6 +493,7 @@ def _iter_prepared_records(
     image_max_pixels: int,
     num_workers: int,
     queue_size: int,
+    existing_record_validator: Callable[[Path], None] | None = None,
 ) -> Iterator[tuple[int, dict[str, Any], dict[str, Any] | None, Exception | None, bool]]:
     """Prepare records concurrently with bounded CPU/RAM prefetch."""
 
@@ -241,8 +509,30 @@ def _iter_prepared_records(
     def prepare(index: int):
         record = records[index]
         output_file = _output_path(output_root, index, compress)
+        other_compression_file = _output_path(output_root, index, not compress)
+        if other_compression_file.exists():
+            if not overwrite:
+                raise ValueError(
+                    "existing feature record uses a different compression mode: "
+                    f"{other_compression_file}; pass overwrite=True to rebuild it"
+                )
+            other_compression_file.unlink()
         if output_file.exists() and not overwrite:
-            return index, record, None, None, True
+            try:
+                if existing_record_validator is not None:
+                    existing_record_validator(output_file)
+                else:
+                    from specforge.runtime.data_plane.feature_store import (
+                        validate_feature_file_envelope,
+                    )
+
+                    validate_feature_file_envelope(output_file)
+            except ValueError:
+                # Rebuild a damaged record instead of silently treating it as
+                # complete. _save_record publishes the replacement atomically.
+                pass
+            else:
+                return index, record, None, None, True
         try:
             prepared = prepare_training_example(
                 get_processor(),
@@ -280,6 +570,11 @@ def _iter_prepared_records(
 
 def main() -> int:
     args = parse_args()
+    if args.tp_size != 1:
+        raise ValueError(
+            "LLaVA feature capture currently requires --tp-size 1; "
+            "scale with data-parallel GPUs"
+        )
     if not 0 < args.sglang_mem_fraction_static <= 1:
         raise ValueError("--sglang-mem-fraction-static must be in (0, 1]")
     for name in (
@@ -299,17 +594,22 @@ def main() -> int:
         )
     with open(args.draft_model_config, encoding="utf-8") as handle:
         draft_config = json.load(handle)
-    layer_ids = (
-        list(draft_config["dflash_config"]["target_layer_ids"])
-        if args.strategy == "dflash"
-        else [0]
+    layer_ids, feature_layout = _resolve_capture_layer_ids(
+        draft_config,
+        strategy=args.strategy,
+    )
+    manifest_sha256 = _file_sha256(args.manifest)
+    output_root = Path(args.output_path).expanduser().resolve()
+    compression_mode_changed = _validate_capture_compression_mode(
+        output_root,
+        compress=args.compress,
+        overwrite=args.overwrite,
     )
 
     init_distributed(timeout=args.dist_timeout, tp_size=args.tp_size)
     dp_group = get_dp_group()
     rank = dist.get_rank(dp_group)
     world_size = dist.get_world_size(dp_group)
-    output_root = Path(args.output_path).expanduser().resolve()
     output_root.mkdir(parents=True, exist_ok=True)
 
     try:
@@ -323,6 +623,43 @@ def main() -> int:
             args.target_model_path,
             trust_remote_code=args.trust_remote_code,
         )
+        if rank == 0:
+            if compression_mode_changed:
+                _clear_capture_rows(output_root)
+            from specforge.hidden_state import processor_asset_fingerprint
+
+            processor_assets_fingerprint = processor_asset_fingerprint(
+                args.target_model_path
+            )
+            preprocessing_fingerprint = _preprocessing_fingerprint(
+                args,
+                processor,
+                target_config,
+                processor_assets_fingerprint=processor_assets_fingerprint,
+                image_source_fingerprint=(
+                    _image_source_fingerprint(records, args.image_root)
+                    if feature_layout is not None
+                    else None
+                ),
+            )
+            metadata_path = _write_capture_metadata_if_required(
+                output_root=output_root,
+                strategy=args.strategy,
+                layer_ids=layer_ids,
+                target_config=target_config,
+                phase=args.phase,
+                target_model_path=args.target_model_path,
+                draft_config=draft_config,
+                manifest_sha256=manifest_sha256,
+                preprocessing_fingerprint=preprocessing_fingerprint,
+                processor_assets_fingerprint=processor_assets_fingerprint,
+                max_length=args.max_length,
+                overwrite=args.overwrite,
+            )
+            if args.strategy == "dflash":
+                completion_path = output_root / "capture_complete.json"
+                completion_path.unlink(missing_ok=True)
+        dist.barrier(group=dp_group)
         capture = load_offline_capture(
             args.target_model_path,
             trust_remote_code=args.trust_remote_code,
@@ -353,6 +690,13 @@ def main() -> int:
             pad_token_id = processor.tokenizer.eos_token_id or 0
         pending_saves: deque[Future] = deque()
         prepared_batch: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+        existing_record_validator = None
+        if feature_layout is not None:
+            existing_record_validator = lambda path: _validate_raw10_capture_file(
+                path,
+                capture_layer_ids=layer_ids,
+                hidden_size=feature_layout.hidden_size,
+            )
 
         with ThreadPoolExecutor(max_workers=args.num_io_threads) as io_executor:
             def submit_save(path: Path, payload: dict[str, torch.Tensor]) -> None:
@@ -403,12 +747,28 @@ def main() -> int:
                     if positions.ndim == 3:
                         positions = positions[:, 0]
                     payload = {
-                            "input_ids": prepared["input_ids"][0].to(torch.int32),
-                            "loss_mask": prepared["loss_mask"][0].to(torch.float32),
-                            "position_ids": positions.to(torch.int32),
+                        "input_ids": prepared["input_ids"][0].to(torch.int32),
+                        "loss_mask": prepared["loss_mask"][0].to(torch.float32),
+                        "position_ids": positions.to(torch.int32),
                     }
                     if args.strategy == "dflash":
-                        payload["hidden_states"] = hidden.cpu().contiguous()
+                        if feature_layout is not None:
+                            visual_token_mask = visual_token_mask_from_input_ids(
+                                prepared["input_ids"][0],
+                                visual_token_ids=visual_token_ids_from_config(
+                                    target_config
+                                ),
+                            )
+                            payload.update(
+                                _raw10_feature_payload(
+                                    hidden,
+                                    visual_token_mask,
+                                    capture_layer_ids=layer_ids,
+                                    feature_layout=feature_layout,
+                                )
+                            )
+                        else:
+                            payload["hidden_states"] = hidden.cpu().contiguous()
                     else:
                         from specforge.algorithms.msd.data import (
                             validate_msd_capture_record,
@@ -455,6 +815,7 @@ def main() -> int:
                 image_max_pixels=args.image_max_pixels,
                 num_workers=args.num_preprocess_workers,
                 queue_size=args.preprocess_queue_size,
+                existing_record_validator=existing_record_validator,
             ):
                 if exists:
                     processed += 1
@@ -492,16 +853,20 @@ def main() -> int:
                 "the strict 68k pipeline refuses a partial feature set"
             )
         if rank == 0:
-            metadata_path = _write_capture_metadata_if_required(
-                output_root=output_root,
-                strategy=args.strategy,
-                layer_ids=layer_ids,
-                target_config=target_config,
-                phase=args.phase,
-                target_model_path=args.target_model_path,
-            )
-            if metadata_path is not None:
+            if args.strategy == "dflash":
+                metadata = json.loads(
+                    (output_root / "hidden_state_metadata.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                _write_capture_completion(
+                    output_root,
+                    manifest_sha256=manifest_sha256,
+                    record_count=int(counts[0]),
+                    cache_fingerprint=metadata.get("cache_fingerprint"),
+                )
                 print(f"Hidden-state metadata written to {output_root}")
+        dist.barrier(group=dp_group)
     finally:
         destroy_distributed()
     return 0

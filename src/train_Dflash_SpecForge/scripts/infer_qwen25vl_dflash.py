@@ -133,7 +133,12 @@ def main() -> int:
         )
 
         state = resolve_training_state(args.checkpoint)
-        draft = materialize_draft(state, args.draft_model_config)
+        draft = materialize_draft(
+            state,
+            args.draft_model_config,
+            target_model_path=args.target_model_path,
+            target_model_revision=getattr(target_config, "_commit_hash", None),
+        )
         draft.to(device=device, dtype=torch.bfloat16).eval()
         speculative = draft.spec_generate(
             target,
@@ -169,6 +174,7 @@ def main() -> int:
             {
                 "sample_id": sample_id,
                 "text": text,
+                "visual_retention_requested": args.visual_retention,
                 "speculative_metrics": getattr(draft, "last_speculative_metrics", {}),
             },
             ensure_ascii=False,

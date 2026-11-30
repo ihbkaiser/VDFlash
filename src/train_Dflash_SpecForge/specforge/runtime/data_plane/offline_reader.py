@@ -99,8 +99,12 @@ class OfflineManifestReader:
         max_len: int = 2048,
         target_repr: Optional[str] = "hidden_state",
         validate_files: Optional[bool] = None,
+        feature_files: Optional[List[str]] = None,
     ) -> None:
         self.hidden_states_path = hidden_states_path
+        self.feature_files = (
+            tuple(feature_files) if feature_files is not None else None
+        )
         self.run_id = run_id
         self.strategy = strategy
         self.target_model_version = target_model_version
@@ -115,7 +119,12 @@ class OfflineManifestReader:
                     raise ValueError(f"incomplete teacher cache: {hidden_states_path}")
                 with open(complete, encoding="utf-8") as reader:
                     expected = json.load(reader)["count"]
-                if len(list_feature_files(hidden_states_path)) != expected:
+                files = (
+                    self.feature_files
+                    if self.feature_files is not None
+                    else list_feature_files(hidden_states_path)
+                )
+                if len(files) != expected:
                     raise ValueError(f"teacher cache feature count mismatch: {hidden_states_path}")
                 self.teacher_cache = True
         self.ttt_length = ttt_length
@@ -168,7 +177,12 @@ class OfflineManifestReader:
         )
 
     def __iter__(self) -> Iterator[SampleRef]:
-        for index, path in enumerate(list_feature_files(self.hidden_states_path)):
+        files = (
+            self.feature_files
+            if self.feature_files is not None
+            else list_feature_files(self.hidden_states_path)
+        )
+        for index, path in enumerate(files):
             yield self._ref_for(index, path)
 
     def read(self, limit: Optional[int] = None) -> List[SampleRef]:

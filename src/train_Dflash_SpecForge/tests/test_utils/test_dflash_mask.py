@@ -9,6 +9,7 @@ from specforge.algorithms.common.dflash_family_model import (
     OnlineDFlashModel,
     OnlineDominoModel,
     OnlineDSparkModel,
+    FLEX_ATTENTION_AVAILABLE,
     create_dflash_block_mask,
     create_dflash_sdpa_mask,
 )
@@ -79,7 +80,7 @@ class TestDFlashMask(unittest.TestCase):
 
     def setUp(self):
         torch.manual_seed(42)
-        self.device = torch.device("cuda")
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     def _compare_masks(
         self,
@@ -133,6 +134,8 @@ class TestDFlashMask(unittest.TestCase):
         sliding_window=None,
     ):
         """Verify create_dflash_block_mask block-level mask is consistent with reference."""
+        if not FLEX_ATTENTION_AVAILABLE:
+            self.skipTest("PyTorch FlexAttention BlockMask is unavailable")
         anchor_positions = anchor_positions.to(self.device)
         block_keep_mask = block_keep_mask.to(self.device)
 
@@ -409,6 +412,8 @@ class TestDFlashMask(unittest.TestCase):
 
     def test_sliding_block_mask_matches_element_reference(self):
         """Flex and dense masks implement the same sliding-layer rule."""
+        if not FLEX_ATTENTION_AVAILABLE:
+            self.skipTest("PyTorch FlexAttention BlockMask is unavailable")
         anchors = torch.tensor([[6, 12]], device=self.device)
         keep = torch.tensor([[True, False]], device=self.device)
         mask_args = {

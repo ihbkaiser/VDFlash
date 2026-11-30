@@ -75,6 +75,115 @@ def test_capture_target_hidden_states_keeps_only_requested_layers_and_removes_ho
     assert all(not layer._forward_hooks for layer in target.model.language_model.layers)
 
 
+def test_modality_specific_target_capture_packs_distinct_layer_lists():
+    layers = nn.ModuleList([_CaptureLayer(index) for index in range(4)])
+
+    class MixedTarget:
+        config = SimpleNamespace(image_token_id=7, video_token_id=8)
+
+        def __init__(self):
+            self.model = SimpleNamespace(
+                language_model=SimpleNamespace(layers=layers)
+            )
+
+        def __call__(self, input_ids, **kwargs):
+            del kwargs
+            hidden = torch.zeros((input_ids.shape[0], input_ids.shape[1], 2))
+            for layer in layers:
+                hidden = layer(hidden)[0]
+            return SimpleNamespace(
+                logits=torch.zeros((input_ids.shape[0], input_ids.shape[1], 4)),
+                past_key_values=None,
+            )
+
+    draft = SimpleNamespace(
+        conditioning_type="modality_specific",
+        target_layer_ids=[2, 3],
+        text_target_layer_ids=[2, 3],
+        visual_target_layer_ids=[0, 1],
+    )
+    decoder = InstrumentedDFlashDecoder(
+        MixedTarget(), draft, device=torch.device("cpu")
+    )
+    input_ids = torch.tensor([[7, 2, 8]])
+
+    _output, context = decoder._target_forward_with_context(
+        {"input_ids": input_ids}
+    )
+
+    expected = torch.tensor(
+        [[[0.0, 0.0, 1.0, 1.0], [3.0, 3.0, 6.0, 6.0], [0.0, 0.0, 1.0, 1.0]]]
+    )
+    assert torch.equal(context, expected)
+    assert torch.equal(
+        decoder._last_context_visual_mask,
+        torch.tensor([[True, False, True]]),
+    )
+
+
+def test_instrumented_decode_forwards_modality_mask_to_draft():
+    layers = nn.ModuleList([_CaptureLayer(index) for index in range(4)])
+
+    class MixedDecodeTarget(_Target):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(image_token_id=7, video_token_id=8)
+            self.model = SimpleNamespace(
+                language_model=SimpleNamespace(layers=layers)
+            )
+
+        def __call__(self, input_ids, past_key_values=None, **kwargs):
+            attention_mask = kwargs.get("attention_mask")
+            self.calls.append(
+                {
+                    "has_video": "pixel_values_videos" in kwargs,
+                    "attention_mask": attention_mask.detach().clone()
+                    if torch.is_tensor(attention_mask)
+                    else None,
+                }
+            )
+            hidden = self.embed_tokens(input_ids)
+            for layer in layers:
+                hidden = layer(hidden)[0]
+            cache = past_key_values or _Cache()
+            return SimpleNamespace(
+                logits=self.lm_head(self.embed_tokens(input_ids)),
+                past_key_values=_Cache(cache.get_seq_length() + input_ids.shape[1]),
+            )
+
+    class MaskRecordingDraft(_Draft):
+        conditioning_type = "modality_specific"
+        target_layer_ids = [2, 3]
+        visual_target_layer_ids = [0, 1]
+        text_target_layer_ids = [2, 3]
+
+        def __init__(self):
+            self.visual_masks = []
+
+        def __call__(self, target_hidden, noise_embedding, visual_token_mask, **kwargs):
+            self.visual_masks.append(visual_token_mask.detach().cpu().clone())
+            return super().__call__(target_hidden, noise_embedding, **kwargs)
+
+    target = MixedDecodeTarget()
+    draft = MaskRecordingDraft()
+    decoder = InstrumentedDFlashDecoder(target, draft, device=torch.device("cpu"))
+    input_ids = torch.tensor([[1, 7, 2]])
+
+    decoder.decode(
+        input_ids=input_ids,
+        position_ids=torch.arange(input_ids.shape[1]).view(1, -1),
+        target_kwargs={"attention_mask": torch.ones_like(input_ids)},
+        max_new_tokens=4,
+        stop_token_ids=[],
+    )
+
+    assert draft.visual_masks
+    assert torch.equal(
+        draft.visual_masks[0], torch.tensor([[False, True, False]])
+    )
+    assert all(not bool(mask.any()) for mask in draft.visual_masks[1:])
+
+
 def test_extract_context_feature_moves_selected_layers_to_requested_device():
     hidden_states = (
         torch.zeros(1, 2, 3),

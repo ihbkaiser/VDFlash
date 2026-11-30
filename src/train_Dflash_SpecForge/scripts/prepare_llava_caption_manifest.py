@@ -13,10 +13,24 @@ import argparse
 import hashlib
 import json
 import os
+import sys
 import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
+
+_REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
+if str(_REPOSITORY_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPOSITORY_ROOT))
+
+from src.Dflash_sparrow.prompting import (
+    SPARROW_PHASE2_MIN_RESPONSE_WORDS,
+    SPARROW_PHASE2_RESPONSE_INSTRUCTION,
+    SPARROW_PHASE2_RESPONSE_PIPELINE,
+    augment_sparrow_phase2_prompt,
+    sparrow_phase2_user_content,
+    validate_sparrow_phase2_response,
+)
 
 
 def safe_relative_image_path(value: str) -> str:
@@ -31,11 +45,8 @@ def safe_relative_image_path(value: str) -> str:
 
 
 def _caption_content(prompt: str) -> list[dict[str, str]]:
-    """Build one image plus text content, preserving prompt semantics."""
+    """Build one image plus text content, preserving the selected prompt."""
 
-    # The source records are single-turn captions.  Qwen receives the image
-    # as a structured content item; any legacy <image> marker is removed from
-    # the text because the structured item is the canonical image placeholder.
     cleaned = prompt.replace("<image>", "").replace("<Image>", "").strip()
     content: list[dict[str, str]] = [{"type": "image"}]
     if cleaned:
@@ -91,6 +102,45 @@ def _validate_image_sources(
                 )
 
 
+def _validate_response_generation_metadata(
+    source: Path,
+    *,
+    source_sha256: str,
+    record_count: int,
+) -> dict[str, Any]:
+    metadata_path = source.with_suffix(source.suffix + ".meta.json")
+    if not metadata_path.is_file():
+        raise ValueError(
+            "Sparrow Phase 2 requires target-generated responses; run "
+            "src/Dflash_sparrow/generate_phase2_responses.py before building the cache"
+        )
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"invalid target-response metadata: {exc}") from exc
+    if not isinstance(metadata, dict):
+        raise ValueError("target-response metadata must be a JSON object")
+    if metadata.get("pipeline") != SPARROW_PHASE2_RESPONSE_PIPELINE:
+        raise ValueError("manifest source is not marked as target-generated Phase 2 data")
+    if metadata.get("phase") != "phase2_multimodal":
+        raise ValueError("target-response metadata has the wrong training phase")
+    if metadata.get("prompt_instruction") != SPARROW_PHASE2_RESPONSE_INSTRUCTION:
+        raise ValueError("target-response metadata has the wrong Sparrow prompt instruction")
+    if metadata.get("target_model") != "Qwen2.5-VL-7B-Instruct":
+        raise ValueError("Sparrow Phase 2 responses must come from Qwen2.5-VL-7B-Instruct")
+    if metadata.get("generation_method") != "greedy":
+        raise ValueError("target-response metadata has an unsupported generation method")
+    if int(metadata.get("min_response_words", 0)) < SPARROW_PHASE2_MIN_RESPONSE_WORDS:
+        raise ValueError("target-response metadata does not require at least 1000 words")
+    if metadata.get("output_sha256") != source_sha256:
+        raise ValueError("target-response metadata does not match the source JSONL hash")
+    if int(metadata.get("records", -1)) != record_count:
+        raise ValueError(
+            "target-response metadata record count does not match source JSONL"
+        )
+    return metadata
+
+
 def prepare_manifest(
     source_path: str | os.PathLike[str],
     output_path: str | os.PathLike[str],
@@ -98,6 +148,7 @@ def prepare_manifest(
     expected_records: int = 68_000,
     image_root: str | os.PathLike[str] | None = None,
     image_archive: str | os.PathLike[str] | None = None,
+    prompt_profile: str = "legacy",
 ) -> dict[str, Any]:
     source = Path(source_path).expanduser().resolve()
     output = Path(output_path).expanduser().resolve()
@@ -105,6 +156,8 @@ def prepare_manifest(
         raise FileNotFoundError(source)
     if image_root is not None and image_archive is not None:
         raise ValueError("pass at most one of image_root or image_archive")
+    if prompt_profile not in {"legacy", "sparrow_phase2"}:
+        raise ValueError("prompt_profile must be 'legacy' or 'sparrow_phase2'")
 
     digest = hashlib.sha256()
     records: list[dict[str, Any]] = []
@@ -123,38 +176,59 @@ def prepare_manifest(
         if record_id in ids:
             raise ValueError(f"duplicate id {record_id!r} at line {line_number}")
         image = safe_relative_image_path(source_record["image"])
+        original_prompt = source_record.get("original_prompt", source_record["prompt"])
         prompt = source_record["prompt"]
         response = source_record["response"]
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError(f"record {record_id} has an empty prompt")
         if not isinstance(response, str) or not response.strip():
             raise ValueError(f"record {record_id} has an empty response")
+        if prompt_profile == "sparrow_phase2":
+            if not isinstance(original_prompt, str) or not original_prompt.strip():
+                raise ValueError(f"record {record_id} has an empty original_prompt")
+            prompt = augment_sparrow_phase2_prompt(prompt)
+            try:
+                validate_sparrow_phase2_response(response)
+            except ValueError as exc:
+                raise ValueError(f"record {record_id}: {exc}") from exc
         ids.add(record_id)
         image_paths.append(image)
-        records.append(
-            {
-                "id": record_id,
-                "image": image,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": _caption_content(prompt),
-                    },
-                    {
-                        "role": "assistant",
-                        "content": [{"type": "text", "text": response}],
-                    },
-                ],
-                "prompt": prompt,
-                "response": response,
-                "source_line": line_number,
-            }
+        content = (
+            sparrow_phase2_user_content(prompt)
+            if prompt_profile == "sparrow_phase2"
+            else _caption_content(prompt)
         )
+        record = {
+            "id": record_id,
+            "image": image,
+            "messages": [
+                {"role": "user", "content": content},
+                {"role": "assistant", "content": [{"type": "text", "text": response}]},
+            ],
+            "prompt": prompt,
+            "response": response,
+            "source_line": line_number,
+        }
+        if prompt_profile == "sparrow_phase2":
+            record["original_prompt"] = original_prompt
+        records.append(record)
 
     if expected_records and len(records) != expected_records:
         raise ValueError(
             f"expected exactly {expected_records} valid records, found {len(records)}"
         )
+    response_generation = None
+    if prompt_profile == "sparrow_phase2":
+        response_generation = _validate_response_generation_metadata(
+            source,
+            source_sha256=digest.hexdigest(),
+            record_count=len(records),
+        )
+        for record in records:
+            record["response_model"] = response_generation["target_model"]
+            record["response_target_revision"] = response_generation.get(
+                "target_model_revision"
+            )
     _validate_image_sources(
         image_paths,
         image_root=Path(image_root).expanduser().resolve() if image_root else None,
@@ -166,8 +240,16 @@ def prepare_manifest(
     output.parent.mkdir(parents=True, exist_ok=True)
     metadata = {
         "format": "llava_caption_v1",
+        "prompt_profile": prompt_profile,
         "source": str(source),
         "source_sha256": digest.hexdigest(),
+        "phase": "phase2_multimodal",
+        "prompt_instruction": (
+            SPARROW_PHASE2_RESPONSE_INSTRUCTION
+            if prompt_profile == "sparrow_phase2"
+            else None
+        ),
+        "response_generation": response_generation,
         "records": len(records),
         "unique_images": len(set(image_paths)),
         "image_root": str(Path(image_root).expanduser().resolve())
@@ -204,6 +286,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--image-root")
     parser.add_argument("--image-archive")
     parser.add_argument("--expected-records", type=int, default=68_000)
+    parser.add_argument(
+        "--prompt-profile",
+        choices=("legacy", "sparrow_phase2"),
+        default="legacy",
+        help="Use the paper-derived long-response contract for Sparrow Phase 2.",
+    )
     args = parser.parse_args(argv)
     metadata = prepare_manifest(
         args.source_path,
@@ -211,6 +299,7 @@ def main(argv: list[str] | None = None) -> int:
         expected_records=args.expected_records,
         image_root=args.image_root,
         image_archive=args.image_archive,
+        prompt_profile=args.prompt_profile,
     )
     print(json.dumps(metadata, ensure_ascii=False, sort_keys=True))
     return 0

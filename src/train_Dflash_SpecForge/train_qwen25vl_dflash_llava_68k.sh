@@ -38,7 +38,7 @@ fi
 PYTHON_BIN=${PYTHON_BIN:-python3}
 # Keep the local SpecForge package importable when this launcher is invoked
 # from the repository root or from a scheduler working directory.
-export PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$ROOT_DIR/..:$ROOT_DIR:$ROOT_DIR/../..${PYTHONPATH:+:$PYTHONPATH}"
 SOURCE_JSONL=${SOURCE_JSONL:-}
 IMAGE_ROOT=${IMAGE_ROOT:-}
 IMAGE_ARCHIVE=${IMAGE_ARCHIVE:-}
@@ -75,7 +75,11 @@ PHASE2_TARGET_LAYER_IDS=${SPECFORGE_PHASE2_TARGET_LAYER_IDS:-}
 DRAFT_NUM_HIDDEN_LAYERS=${SPECFORGE_DFLASH_DEPTH:-5}
 RUN_SUFFIX=${SPECFORGE_RUN_SUFFIX:-}
 DRAFT_CONFIG_SUFFIX=${SPECFORGE_DRAFT_CONFIG_SUFFIX:-}
+DRAFT_CONFIG_OVERRIDE=${SPECFORGE_DRAFT_CONFIG:-}
+EXPLICIT_PHASE2_LAYER_IDS=${SPECFORGE_PHASE2_TARGET_LAYER_IDS:-}
+EXPLICIT_DFLASH_DEPTH=${SPECFORGE_DFLASH_DEPTH:-}
 MIGRATE_LEGACY_METADATA=${SPECFORGE_MIGRATE_LEGACY_HIDDEN_STATE_METADATA:-0}
+PROMPT_PROFILE=${SPECFORGE_LLAVA_PROMPT_PROFILE:-}
 
 usage() {
   cat <<'EOF'
@@ -109,12 +113,15 @@ Optional environment:
   SPECFORGE_RUN_SUFFIX=suffix appended to run IDs to isolate ablations
   SPECFORGE_DRAFT_CONFIG_SUFFIX=suffix for concurrent depth config files
   SPECFORGE_DATA_CACHE_ROOT=per-job dataset cache directory
+  SPECFORGE_LLAVA_PROMPT_PROFILE=legacy|sparrow_phase2
+                     override manifest prompt/data contract
   SPECFORGE_MIGRATE_LEGACY_HIDDEN_STATE_METADATA=1 for old row-only caches
 
 Options:
   --env-file FILE
   --env-file=FILE
   --phase data|capture|train|infer|all
+  --draft-config FILE  use a pre-resolved DFlash config for every phase
   --gpus N
   --resume
   --help
@@ -126,6 +133,8 @@ while (($#)); do
     --env-file) shift 2 ;;
     --env-file=*) shift ;;
     --phase) PHASE=${2:?--phase requires a value}; shift 2 ;;
+    --draft-config) DRAFT_CONFIG_OVERRIDE=${2:?--draft-config requires a path}; shift 2 ;;
+    --draft-config=*) DRAFT_CONFIG_OVERRIDE=${1#--draft-config=}; shift ;;
     --gpus) GPU_COUNT=${2:?--gpus requires a value}; shift 2 ;;
     --resume) RESUME=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -211,9 +220,6 @@ esac
 if [[ -z "$ARTIFACT_ROOT" ]]; then
   ARTIFACT_ROOT="$ROOT_DIR/artifacts/qwen25vl_${MODEL_SIZE}_dflash_llava68k"
 fi
-DATA_CACHE_ROOT=${SPECFORGE_DATA_CACHE_ROOT:-"$ARTIFACT_ROOT/cache"}
-mkdir -p "$DATA_CACHE_ROOT"
-
 DRAFT_CONFIG="$ARTIFACT_ROOT/draft_config_phase2${DRAFT_CONFIG_SUFFIX}.json"
 resolve_phase_config() {
   local source=$1 destination=$2 phase=$3 layer_ids=${4:-} draft_layers=${5:-}
@@ -230,14 +236,68 @@ resolve_phase_config() {
   fi
   "$PYTHON_BIN" "$ROOT_DIR/scripts/resolve_dflash_config.py" "${args[@]}"
 }
-resolve_phase_config \
-  "$BASE_DRAFT_CONFIG" "$DRAFT_CONFIG" phase2 "$PHASE2_TARGET_LAYER_IDS" \
-  "$DRAFT_NUM_HIDDEN_LAYERS"
+if [[ -n "$DRAFT_CONFIG_OVERRIDE" ]]; then
+  if [[ -n "$EXPLICIT_PHASE2_LAYER_IDS" || -n "$EXPLICIT_DFLASH_DEPTH" ]]; then
+    echo "--draft-config cannot be combined with SPECFORGE_PHASE2_TARGET_LAYER_IDS or SPECFORGE_DFLASH_DEPTH; put the desired values in the config" >&2
+    exit 2
+  fi
+  if [[ ! -f "$DRAFT_CONFIG_OVERRIDE" ]]; then
+    echo "draft config not found: $DRAFT_CONFIG_OVERRIDE" >&2
+    exit 2
+  fi
+  DRAFT_CONFIG=$(realpath "$DRAFT_CONFIG_OVERRIDE")
+  VARIANT_NAME=$("$PYTHON_BIN" "$ROOT_DIR/../Dflash_sparrow/validate_config.py" \
+    --config "$DRAFT_CONFIG" --model-size "$MODEL_SIZE" --print-variant)
+else
+  resolve_phase_config \
+    "$BASE_DRAFT_CONFIG" "$DRAFT_CONFIG" phase2 "$PHASE2_TARGET_LAYER_IDS" \
+    "$DRAFT_NUM_HIDDEN_LAYERS"
+  VARIANT_NAME=dflash
+fi
+if [[ -z "$PROMPT_PROFILE" ]]; then
+  if [[ "$VARIANT_NAME" == sparrow-* ]]; then
+    PROMPT_PROFILE=sparrow_phase2
+  else
+    PROMPT_PROFILE=legacy
+  fi
+fi
+case "$PROMPT_PROFILE" in
+  legacy|sparrow_phase2) ;;
+  *) echo "SPECFORGE_LLAVA_PROMPT_PROFILE must be legacy or sparrow_phase2" >&2; exit 2 ;;
+esac
+if [[ "$VARIANT_NAME" != dflash ]]; then
+  RUN_ID="${RUN_ID}-${VARIANT_NAME}"
+fi
+DATA_CACHE_ROOT=${SPECFORGE_DATA_CACHE_ROOT:-"$ARTIFACT_ROOT/cache-$VARIANT_NAME"}
+mkdir -p "$DATA_CACHE_ROOT"
 
 MANIFEST="$ARTIFACT_ROOT/manifest.jsonl"
 FEATURE_ROOT="$ARTIFACT_ROOT/hidden_states"
 IMAGE_STAGE_ROOT="$ARTIFACT_ROOT/images"
 RUN_OUTPUT="$OUTPUT_ROOT/$RUN_ID"
+echo "[config] variant=$VARIANT_NAME run_id=$RUN_ID draft_config=$DRAFT_CONFIG"
+
+checkpoint_exists() {
+  local candidate
+  for candidate in "$RUN_OUTPUT/$RUN_ID-latest" "$RUN_OUTPUT/$RUN_ID-step"*; do
+    if [[ -e "$candidate" || -L "$candidate" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+if [[ "$PHASE" == train || "$PHASE" == all ]]; then
+  if (( RESUME == 1 )); then
+    if [[ ! -e "$RUN_OUTPUT/$RUN_ID-latest" ]]; then
+      echo "resume requested but latest checkpoint is missing: $RUN_OUTPUT/$RUN_ID-latest" >&2
+      exit 1
+    fi
+  elif checkpoint_exists; then
+    echo "run output already has a checkpoint at $RUN_OUTPUT; pass --resume or choose a new SPECFORGE_RUN_SUFFIX" >&2
+    exit 1
+  fi
+fi
 
 feature_count() {
   if [[ ! -d "$FEATURE_ROOT" ]]; then
@@ -248,10 +308,31 @@ feature_count() {
 }
 
 validate_feature_cache() {
-  "$PYTHON_BIN" "$ROOT_DIR/scripts/validate_hidden_state_cache.py" \
-    --feature-root "$FEATURE_ROOT" \
-    --draft-model-config "$DRAFT_CONFIG" \
+  local require_complete=${1:-0}
+  local metadata_only=${2:-0}
+  local reuse_payload_integrity=${3:-0}
+  local args=(
+    --feature-root "$FEATURE_ROOT"
+    --draft-model-config "$DRAFT_CONFIG"
     --phase phase2
+  )
+  [[ -f "$MANIFEST" ]] || { echo "manifest missing for cache validation: $MANIFEST" >&2; exit 1; }
+  args+=(--manifest "$MANIFEST" --max-length "$MAX_LENGTH"
+         --expected-records "$EXPECTED_RECORDS")
+  if [[ -n "$TARGET_MODEL_PATH" ]]; then
+    args+=(--target-model "$TARGET_MODEL_PATH")
+  fi
+  if [[ "$require_complete" == 1 ]]; then
+    args+=(--require-complete)
+  fi
+  if [[ "$metadata_only" == 1 ]]; then
+    args+=(--metadata-only)
+  fi
+  if [[ "$reuse_payload_integrity" == 1 ]]; then
+    args+=(--reuse-payload-integrity)
+  fi
+  "$PYTHON_BIN" "$ROOT_DIR/scripts/validate_hidden_state_cache.py" \
+    "${args[@]}"
 }
 
 migrate_legacy_metadata() {
@@ -290,7 +371,8 @@ if [[ "$PHASE" == data || "$PHASE" == all ]]; then
     image_args+=(--image-archive "$IMAGE_ARCHIVE")
   fi
   "$PYTHON_BIN" "$ROOT_DIR/scripts/prepare_llava_caption_manifest.py" \
-    --input "$SOURCE_JSONL" --output "$MANIFEST" "${image_args[@]}"
+    --input "$SOURCE_JSONL" --output "$MANIFEST" \
+    --prompt-profile "$PROMPT_PROFILE" "${image_args[@]}"
   if [[ -n "$IMAGE_ARCHIVE" ]]; then
     "$PYTHON_BIN" "$ROOT_DIR/scripts/materialize_llava_images.py" \
       --manifest "$MANIFEST" --archive "$IMAGE_ARCHIVE" --output-root "$IMAGE_STAGE_ROOT"
@@ -309,23 +391,34 @@ if [[ "$PHASE" == capture || "$PHASE" == all ]]; then
   require_value IMAGE_ROOT
   existing_features=$(feature_count)
   if ((existing_features > 0)); then
+    if (( RESUME == 0 )); then
+      echo "Offline features already exist at $FEATURE_ROOT; pass --resume or use a new ARTIFACT_ROOT" >&2
+      exit 1
+    fi
     migrate_legacy_metadata
-    validate_feature_cache
-  fi
-  if ((existing_features > 0 && !RESUME)); then
-    echo "Offline features already exist at $FEATURE_ROOT; pass --resume or use a new ARTIFACT_ROOT" >&2
-    exit 1
+    validate_feature_cache 0 1
   fi
   mkdir -p "$FEATURE_ROOT"
   if [[ "$SKIP_PREFLIGHT" == 1 ]]; then
     echo "Skipping LLaVA preflight (SKIP_PREFLIGHT=1)"
   else
-    "$PYTHON_BIN" "$ROOT_DIR/scripts/preflight_llava_caption.py" \
-      --manifest "$MANIFEST" --image-root "$IMAGE_ROOT" \
-      --target-model-path "$TARGET_MODEL_PATH" \
-      --draft-model-config "$DRAFT_CONFIG" \
-      --output-path "$FEATURE_ROOT" --max-length "$MAX_LENGTH" \
+    preflight_args=(
+      --manifest "$MANIFEST" --image-root "$IMAGE_ROOT"
+      --target-model-path "$TARGET_MODEL_PATH"
+      --draft-model-config "$DRAFT_CONFIG"
+      --output-path "$FEATURE_ROOT" --max-length "$MAX_LENGTH"
       --expected-records "$EXPECTED_RECORDS"
+      --capture-batch-size "$CAPTURE_BATCH_SIZE"
+      --capture-ranks "$GPU_COUNT" --io-threads "$CAPTURE_IO_THREADS"
+    )
+    if (( RESUME == 1 )); then
+      preflight_args+=(--resume)
+    fi
+    if (( COMPRESS == 1 )); then
+      preflight_args+=(--compress)
+    fi
+    "$PYTHON_BIN" "$ROOT_DIR/scripts/preflight_llava_caption.py" \
+      "${preflight_args[@]}"
   fi
   compress_args=()
   if [[ "$COMPRESS" == 1 ]]; then
@@ -349,13 +442,18 @@ if [[ "$PHASE" == capture || "$PHASE" == all ]]; then
     --io-queue-size "$CAPTURE_IO_QUEUE" \
     --sglang-mem-fraction-static "$SGLANG_MEM_FRACTION_STATIC" \
     "${compress_args[@]}"
+  if [[ "$PHASE" == capture || "$PHASE" == all ]]; then
+    validate_feature_cache 1
+  fi
 fi
 
 if [[ "$PHASE" == train || "$PHASE" == all ]]; then
   require_value TARGET_MODEL_PATH
   [[ -d "$FEATURE_ROOT" ]] || { echo "feature directory missing: $FEATURE_ROOT" >&2; exit 1; }
   migrate_legacy_metadata
-  validate_feature_cache
+  # First use performs the full payload/CRC scan and records a stat fingerprint.
+  # Later runs reuse it only while metadata and file stats still match.
+  validate_feature_cache 1 0 1
   train_args=(
     "model.target_model_path=$TARGET_MODEL_PATH"
     "model.draft_model_config=$DRAFT_CONFIG"
@@ -403,9 +501,17 @@ if [[ "$PHASE" == infer ]]; then
     IMAGE_ROOT="$IMAGE_STAGE_ROOT"
   fi
   require_value IMAGE_ROOT
-  "$PYTHON_BIN" "$ROOT_DIR/scripts/infer_qwen25vl_dflash.py" \
-    --target-model-path "$TARGET_MODEL_PATH" \
-    --draft-model-config "$DRAFT_CONFIG" \
-    --checkpoint "$RUN_OUTPUT" \
-    --manifest "$MANIFEST" --image-root "$IMAGE_ROOT"
+  run_inference() {
+    local retention=$1
+    "$PYTHON_BIN" "$ROOT_DIR/scripts/infer_qwen25vl_dflash.py" \
+      --target-model-path "$TARGET_MODEL_PATH" \
+      --draft-model-config "$DRAFT_CONFIG" \
+      --checkpoint "$RUN_OUTPUT" \
+      --manifest "$MANIFEST" --image-root "$IMAGE_ROOT" \
+      --visual-retention "$retention"
+  }
+  run_inference 1.0
+  if [[ "$VARIANT_NAME" == sparrow-* ]]; then
+    run_inference 0.0
+  fi
 fi

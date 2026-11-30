@@ -161,14 +161,34 @@ def _offline_io(
     *,
     ttt_length: int,
     use_usp_preprocess: bool,
+    modality_specific: bool = False,
+    feature_dim: Optional[int] = None,
+    capture_layer_ids=None,
+    visual_target_layer_ids=None,
+    text_target_layer_ids=None,
 ):
     """Resolve the algorithm-owned normalizer and collator for one modality."""
     provider = algorithm.providers.offline_for(modality)
-    return provider.build_collator(), provider.build_normalizer(
+    if modality == "qwen2_5_vl" and modality_specific:
+        collator = provider.build_collator(modality_specific=True)
+        normalizer_options = {
+            "modality_specific": True,
+            "expected_feature_dim": feature_dim,
+            "visual_target_layer_ids": visual_target_layer_ids,
+            "text_target_layer_ids": text_target_layer_ids,
+        }
+        if capture_layer_ids is not None:
+            normalizer_options["capture_layer_ids"] = capture_layer_ids
+    else:
+        collator = provider.build_collator()
+        normalizer_options = {}
+    normalizer = provider.build_normalizer(
         max_len,
         ttt_length=ttt_length,
         use_usp_preprocess=use_usp_preprocess,
+        **normalizer_options,
     )
+    return collator, normalizer
 
 
 def _shard_offline_refs(
@@ -250,6 +270,12 @@ def _make_offline_eval_data_factory(
     ttt_length: int,
     use_usp_preprocess: bool,
     dataloader_num_workers: int,
+    modality_specific: bool = False,
+    feature_dim: Optional[int] = None,
+    capture_layer_ids=None,
+    visual_target_layer_ids=None,
+    text_target_layer_ids=None,
+    feature_files=None,
 ):
     """Build a fresh re-iterable eval loader over the offline feature path."""
     provider = algorithm.providers.offline_for(modality)
@@ -259,13 +285,30 @@ def _make_offline_eval_data_factory(
         max_len,
         ttt_length=ttt_length,
         use_usp_preprocess=use_usp_preprocess,
+        modality_specific=modality_specific,
+        feature_dim=feature_dim,
+        capture_layer_ids=capture_layer_ids,
+        visual_target_layer_ids=visual_target_layer_ids,
+        text_target_layer_ids=text_target_layer_ids,
     )
     eval_run_id = f"{run_id}-eval"
+    reader_options = {}
+    if modality == "qwen2_5_vl" and modality_specific:
+        reader_options["feature_keys"] = (
+            "input_ids",
+            "loss_mask",
+            "hidden_states",
+            "position_ids",
+            "visual_token_mask",
+        )
+    if feature_files is not None:
+        reader_options["feature_files"] = feature_files
     refs = provider.build_reader(
         hidden_states_path,
         run_id=eval_run_id,
         ttt_length=ttt_length,
         max_len=max_len,
+        **reader_options,
     ).read()
     refs = _shard_offline_refs(
         refs, use_usp_preprocess=use_usp_preprocess, shuffle=False
@@ -536,6 +579,123 @@ def _validate_offline_trainer_tp(tp_size: int) -> None:
         )
 
 
+def _validate_modality_cache_roots_once(
+    feature_roots: list[str],
+    *,
+    visual_target_layer_ids,
+    text_target_layer_ids,
+    hidden_size: int,
+    expected_phase: str | None,
+    expected_target_model: str | None,
+    expected_target_model_revision: str | None,
+) -> tuple[
+    dict[str, dict[str, Any]],
+    dict[str, str],
+    dict[str, list[str]],
+]:
+    """Check cache metadata, record coverage, and rank-consistent listings.
+
+    Raw feature payloads are validated as the offline reader loads them. Avoid
+    scanning every large raw10 archive here: the same cache can be reused by
+    several draft variants, and the per-record normalizer checks raw10 tensor
+    shape and dtype before training consumes it.
+    """
+
+    import hashlib
+    import torch.distributed as dist
+    from pathlib import Path
+
+    from specforge.hidden_state import validate_modality_hidden_state_cache
+    from specforge.runtime.data_plane.offline_reader import list_feature_files
+
+    distributed = dist.is_available() and dist.is_initialized()
+    world_size = dist.get_world_size() if distributed else 1
+    root_aliases: dict[str, str] = {}
+    unique_roots: list[str] = []
+    metadata_by_root: dict[str, dict[str, Any]] = {}
+    feature_files_by_root: dict[str, list[str]] = {}
+    listing_signature = None
+    local_exception = None
+    try:
+        for root in feature_roots:
+            root_aliases[root] = str(Path(root).expanduser().resolve())
+        unique_roots = list(dict.fromkeys(root_aliases.values()))
+        for feature_root in unique_roots:
+            # Validate coverage against this same frozen listing.
+            feature_files = list_feature_files(feature_root)
+            feature_files_by_root[feature_root] = feature_files
+            metadata_by_root[feature_root] = validate_modality_hidden_state_cache(
+                feature_root,
+                visual_target_layer_ids=visual_target_layer_ids,
+                text_target_layer_ids=text_target_layer_ids,
+                hidden_size=hidden_size,
+                expected_phase=expected_phase,
+                expected_target_model=expected_target_model,
+                expected_target_model_revision=expected_target_model_revision,
+                validate_raw10_records=False,
+                validate_feature_integrity=False,
+                feature_files=feature_files,
+            )
+        listing_signature = tuple(
+            (
+                root_index,
+                feature_root,
+                len(feature_files_by_root[feature_root]),
+                hashlib.sha256(
+                    "\0".join(
+                        os.path.relpath(
+                            os.path.abspath(feature_path), feature_root
+                        ).replace(os.sep, "/")
+                        for feature_path in feature_files_by_root[feature_root]
+                    ).encode("utf-8")
+                ).hexdigest(),
+                metadata_by_root[feature_root].get("cache_fingerprint"),
+            )
+            for root_index, feature_root in enumerate(unique_roots)
+        )
+    except BaseException as exc:
+        local_exception = exc
+
+    local_error = (
+        f"{type(local_exception).__name__}: {local_exception}"
+        if local_exception is not None
+        else None
+    )
+    if distributed and world_size > 1:
+        exchanges = [None] * world_size
+        dist.all_gather_object(
+            exchanges,
+            {"error": local_error, "listing_signature": listing_signature},
+        )
+        local_error = next(
+            (exchange["error"] for exchange in exchanges if exchange["error"]),
+            None,
+        )
+        if local_error is None:
+            signatures = [exchange["listing_signature"] for exchange in exchanges]
+            if any(signature != signatures[0] for signature in signatures[1:]):
+                raise RuntimeError(
+                    "offline cache ranks observed different ordered cache roots "
+                    "or feature-file listings"
+                )
+    elif local_exception is not None:
+        raise local_exception
+    if local_error is not None:
+        raise RuntimeError(f"offline cache metadata validation failed: {local_error}")
+
+    return (
+        {
+            original_root: metadata_by_root[canonical_root]
+            for original_root, canonical_root in root_aliases.items()
+        },
+        root_aliases,
+        {
+            original_root: feature_files_by_root[canonical_root]
+            for original_root, canonical_root in root_aliases.items()
+        },
+    )
+
+
 def build_offline_runtime(
     *,
     algorithm: AlgorithmRegistration,
@@ -543,6 +703,7 @@ def build_offline_runtime(
     hidden_states_path: str,
     msd_visual_hidden_states_path: Optional[str] = None,
     hidden_state_phase: Optional[str] = None,
+    expected_target_model: Optional[str] = None,
     expected_target_model_revision: Optional[str] = None,
     draft_model,
     target_head,
@@ -583,26 +744,95 @@ def build_offline_runtime(
     """
     _validate_offline_trainer_tp(tp_size)
     provider = algorithm.providers.offline_for(modality)
-    if algorithm.name == "dflash" and hidden_state_phase is not None:
-        from specforge.hidden_state import validate_hidden_state_metadata
+    draft = getattr(draft_model, "draft_model", draft_model)
+    dflash_config = getattr(getattr(draft, "config", None), "dflash_config", {}) or {}
+    modality_specific = (
+        algorithm.name == "dflash"
+        and isinstance(dflash_config, Mapping)
+        and dflash_config.get("conditioning_type") == "modality_specific"
+    )
+    from specforge.hidden_state import RAW10_FEATURE_LAYOUT
 
-        draft = getattr(draft_model, "draft_model", draft_model)
-        for feature_root in (hidden_states_path, eval_hidden_states_path):
-            if not feature_root:
-                continue
-            validate_hidden_state_metadata(
-                feature_root,
-                target_layer_ids=list(draft.target_layer_ids),
+    cache_metadata_by_root = {}
+    canonical_cache_roots = {}
+    cache_feature_files_by_root = {}
+    if algorithm.name == "dflash" and (
+        hidden_state_phase is not None or modality_specific
+    ):
+        from specforge.hidden_state import (
+            validate_hidden_state_metadata,
+        )
+
+        feature_roots = [
+            str(feature_root)
+            for feature_root in (hidden_states_path, eval_hidden_states_path)
+            if feature_root
+        ]
+        if modality_specific:
+            (
+                cache_metadata_by_root,
+                canonical_cache_roots,
+                cache_feature_files_by_root,
+            ) = _validate_modality_cache_roots_once(
+                feature_roots,
+                visual_target_layer_ids=dflash_config.get(
+                    "visual_target_layer_ids", []
+                ),
+                text_target_layer_ids=dflash_config.get(
+                    "text_target_layer_ids", []
+                ),
                 hidden_size=int(draft.config.hidden_size),
                 expected_phase=hidden_state_phase,
+                expected_target_model=expected_target_model,
                 expected_target_model_revision=expected_target_model_revision,
             )
+        else:
+            for feature_root in feature_roots:
+                validate_hidden_state_metadata(
+                    feature_root,
+                    target_layer_ids=list(draft.target_layer_ids),
+                    hidden_size=int(draft.config.hidden_size),
+                    expected_phase=hidden_state_phase,
+                    expected_target_model_revision=expected_target_model_revision,
+                )
+    train_cache_metadata = cache_metadata_by_root.get(str(hidden_states_path), {})
+    eval_cache_metadata = cache_metadata_by_root.get(str(eval_hidden_states_path), {})
+    train_cache_files = cache_feature_files_by_root.get(str(hidden_states_path))
+    eval_cache_files = cache_feature_files_by_root.get(str(eval_hidden_states_path))
+    train_capture_layer_ids = (
+        train_cache_metadata.get("capture_layer_ids")
+        if train_cache_metadata.get("feature_layout") == RAW10_FEATURE_LAYOUT
+        else None
+    )
+    eval_capture_layer_ids = (
+        eval_cache_metadata.get("capture_layer_ids")
+        if eval_cache_metadata.get("feature_layout") == RAW10_FEATURE_LAYOUT
+        else None
+    )
+    if modality_specific:
+        hidden_states_path = canonical_cache_roots.get(
+            str(hidden_states_path), str(hidden_states_path)
+        )
+        if eval_hidden_states_path:
+            eval_hidden_states_path = canonical_cache_roots.get(
+                str(eval_hidden_states_path), str(eval_hidden_states_path)
+            )
+    feature_dim = (
+        5 * int(draft.config.hidden_size)
+        if modality_specific and getattr(draft, "config", None) is not None
+        else None
+    )
     collate_fn, per_sample_transform = _offline_io(
         algorithm,
         modality,
         max_len,
         ttt_length=ttt_length,
         use_usp_preprocess=use_usp_preprocess,
+        modality_specific=modality_specific,
+        feature_dim=feature_dim,
+        capture_layer_ids=train_capture_layer_ids,
+        visual_target_layer_ids=dflash_config.get("visual_target_layer_ids"),
+        text_target_layer_ids=dflash_config.get("text_target_layer_ids"),
     )
     controller = DataFlowController(
         run_id,
@@ -628,11 +858,23 @@ def build_offline_runtime(
 
         source_refs = unsharded_refs_for_epoch(0)
     else:
+        reader_options = {}
+        if modality == "qwen2_5_vl" and modality_specific:
+            reader_options["feature_keys"] = (
+                "input_ids",
+                "loss_mask",
+                "hidden_states",
+                "position_ids",
+                "visual_token_mask",
+            )
+        if train_cache_files is not None:
+            reader_options["feature_files"] = train_cache_files
         source_refs = provider.build_reader(
             hidden_states_path,
             run_id=run_id,
             ttt_length=ttt_length,
             max_len=max_len,
+            **reader_options,
         ).read()
 
         def unsharded_refs_for_epoch(_epoch):
@@ -663,6 +905,12 @@ def build_offline_runtime(
             ttt_length=ttt_length,
             use_usp_preprocess=use_usp_preprocess,
             dataloader_num_workers=dataloader_num_workers,
+            modality_specific=modality_specific,
+            feature_dim=feature_dim,
+            capture_layer_ids=eval_capture_layer_ids,
+            visual_target_layer_ids=dflash_config.get("visual_target_layer_ids"),
+            text_target_layer_ids=dflash_config.get("text_target_layer_ids"),
+            feature_files=eval_cache_files,
         )
     return _assemble_trainer(
         algorithm=algorithm,

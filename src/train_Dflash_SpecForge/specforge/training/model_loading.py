@@ -345,7 +345,7 @@ def _runtime_state_file(source: str) -> Optional[str]:
 
 def _load_specforge_draft_state(
     state_path: str, *, expected_strategy: str
-) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], Dict[str, Any]]:
     import torch
 
     try:
@@ -381,7 +381,7 @@ def _load_specforge_draft_state(
             "target_layer_ids": state["dflash_target_layer_ids"],
             "schema_version": 0,
         }
-    return state["draft_state_dict"], metadata
+    return state["draft_state_dict"], metadata, state
 
 
 def _load_pretrained_draft_state(
@@ -423,23 +423,37 @@ def _draft_target_layer_ids(draft_config: Any) -> Optional[Tuple[int, ...]]:
 
 
 def _projection_keys(model: Any, state: Dict[str, Any]) -> Tuple[str, ...]:
-    keys = tuple(
+    source_keys = tuple(
         key
         for key in state
-        if key == "fc.weight" or key == "fc.bias" or key.startswith("fc.")
+        if key.startswith(("fc.", "visual_proj.", "text_proj."))
     )
-    if not keys:
+    if not source_keys:
         raise ValueError(
             "DFlash warm-start cannot reset the context projection: "
-            "checkpoint has no fc.* weights"
+            "checkpoint has no projection weights"
         )
+    if callable(getattr(getattr(model, "visual_proj", None), "reset_parameters", None)) and callable(
+        getattr(getattr(model, "text_proj", None), "reset_parameters", None)
+    ):
+        keys = tuple(
+            key
+            for key in model.state_dict()
+            if key.startswith(("visual_proj.", "text_proj."))
+        )
+        if keys:
+            return keys
     projection = getattr(model, "fc", None)
     if not callable(getattr(projection, "reset_parameters", None)):
         raise ValueError(
             "DFlash warm-start cannot reset the context projection: "
             "draft model has no resettable fc module"
         )
-    return keys
+    return source_keys
+
+
+def _is_projection_state_key(key: str) -> bool:
+    return key.startswith(("fc.", "visual_proj.", "text_proj."))
 
 
 def warm_start_draft_model(
@@ -450,6 +464,9 @@ def warm_start_draft_model(
     strategy: str,
     allow_missing_embedding: bool = False,
     warm_start_mode: Literal["auto", "strict", "reset_projection", "none"] = "auto",
+    expected_source_phase: Optional[str] = None,
+    expected_target_provenance: Optional[Dict[str, Any]] = None,
+    expected_block_size: Optional[int] = None,
     cache_dir: Optional[str] = None,
     trust_remote_code: bool = False,
 ) -> WarmStartReport:
@@ -467,9 +484,10 @@ def warm_start_draft_model(
         )
 
     runtime_state = _runtime_state_file(source)
+    checkpoint_contract: Optional[Dict[str, Any]] = None
     if runtime_state is not None:
         checkpoint_format: Literal["specforge", "pretrained"] = "specforge"
-        state, source_metadata = _load_specforge_draft_state(
+        state, source_metadata, checkpoint_contract = _load_specforge_draft_state(
             runtime_state,
             expected_strategy=strategy,
         )
@@ -482,8 +500,50 @@ def warm_start_draft_model(
             trust_remote_code=trust_remote_code,
         )
 
+    if expected_source_phase is not None:
+        saved_phase = (source_metadata or {}).get("phase")
+        if checkpoint_format != "specforge" or saved_phase != expected_source_phase:
+            phase_name = "Phase 1" if expected_source_phase == "phase1" else expected_source_phase
+            raise ValueError(
+                f"Sparrow warm-start requires a SpecForge {phase_name} checkpoint; "
+                f"checkpoint phase is {saved_phase!r}"
+            )
+    if expected_block_size is not None:
+        saved_block_size = (checkpoint_contract or {}).get("dflash_block_size")
+        if saved_block_size != expected_block_size:
+            raise ValueError(
+                "Sparrow warm-start DFlash block_size mismatch: "
+                f"checkpoint={saved_block_size!r}, requested={expected_block_size!r}"
+            )
+    if expected_target_provenance is not None:
+        raw_provenance = (checkpoint_contract or {}).get(
+            "specforge_model_provenance"
+        )
+        try:
+            saved_provenance = dict(raw_provenance)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "Sparrow warm-start checkpoint does not record model provenance"
+            ) from exc
+        for key, expected in expected_target_provenance.items():
+            if saved_provenance.get(key) != expected:
+                raise ValueError(
+                    "Sparrow warm-start target model provenance mismatch for "
+                    f"{key}: checkpoint={saved_provenance.get(key)!r}, "
+                    f"requested={expected!r}"
+                )
+
     reset_keys: Tuple[str, ...] = ()
     current_layer_ids = _draft_target_layer_ids(draft_config)
+    dflash_config = getattr(draft_config, "dflash_config", {}) or {}
+    separate_projection = (
+        strategy == "dflash"
+        and isinstance(dflash_config, dict)
+        and dflash_config.get("conditioning_type") == "modality_specific"
+        and dflash_config.get("projector_type") == "separate_linear"
+        and getattr(getattr(model, "visual_proj", None), "weight", None) is not None
+        and getattr(getattr(model, "text_proj", None), "weight", None) is not None
+    )
     if (
         strategy == "dflash"
         and current_layer_ids
@@ -501,6 +561,15 @@ def warm_start_draft_model(
             expected_count=None,
         )
         if source_layer_ids != current_layer_ids:
+            if (
+                isinstance(dflash_config, dict)
+                and dflash_config.get("conditioning_type") == "modality_specific"
+            ):
+                raise ValueError(
+                    "Sparrow warm-start text target layers must match Phase 1: "
+                    f"checkpoint={list(source_layer_ids)!r}, "
+                    f"requested={list(current_layer_ids)!r}"
+                )
             if warm_start_mode == "strict":
                 raise ValueError(
                     "DFlash warm-start hidden-state layer mismatch: "
@@ -508,9 +577,16 @@ def warm_start_draft_model(
                     f"requested={list(current_layer_ids)!r}"
                 )
             reset_keys = _projection_keys(model, state)
-            state = {
-                key: value for key, value in state.items() if key not in reset_keys
-            }
+            if separate_projection:
+                state = {
+                    key: value
+                    for key, value in state.items()
+                    if not _is_projection_state_key(key)
+                }
+            else:
+                state = {
+                    key: value for key, value in state.items() if key not in reset_keys
+                }
             logger.info(
                 "DFlash warm-start layer list changed from %s to %s; "
                 "resetting projection keys=%s",
@@ -518,6 +594,15 @@ def warm_start_draft_model(
                 list(current_layer_ids),
                 list(reset_keys),
             )
+
+    if separate_projection and not reset_keys and "fc.weight" in state:
+        if "fc.bias" in state:
+            raise ValueError(
+                "cannot warm-start bias-free Sparrow V2 projectors from a biased fc layer"
+            )
+        shared_weight = state.pop("fc.weight")
+        state["visual_proj.weight"] = shared_weight.clone()
+        state["text_proj.weight"] = shared_weight.clone()
 
     if not state:
         raise ValueError(f"warm-start checkpoint {source!r} contains no draft weights")
@@ -548,7 +633,11 @@ def warm_start_draft_model(
         )
 
     if reset_keys:
-        model.fc.reset_parameters()
+        if separate_projection:
+            model.visual_proj.reset_parameters()
+            model.text_proj.reset_parameters()
+        else:
+            model.fc.reset_parameters()
 
     report = WarmStartReport(
         source=str(source),

@@ -53,7 +53,9 @@ import logging
 import os
 import threading
 import time
+import zipfile
 import uuid
+import zlib
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, quote, urlparse
 
@@ -239,6 +241,36 @@ def load_feature_file(path: str) -> Dict[str, torch.Tensor]:
         with gzip.open(path, "rb") as f:
             return torch.load(io.BytesIO(f.read()), weights_only=False)
     return torch.load(path, weights_only=False, mmap=True)
+
+
+def validate_feature_file_envelope(path: str | os.PathLike[str]) -> None:
+    """Verify cached feature container structure and payload checksums."""
+
+    feature_path = os.fspath(path)
+    if feature_path.endswith(".gz"):
+        try:
+            with gzip.open(feature_path, "rb") as stream:
+                has_content = False
+                while chunk := stream.read(1024 * 1024):
+                    has_content = True
+        except (EOFError, OSError, zlib.error) as exc:
+            raise ValueError(f"invalid compressed feature file {feature_path}: {exc}") from exc
+        if not has_content:
+            raise ValueError(f"empty compressed feature file: {feature_path}")
+        return
+
+    try:
+        with zipfile.ZipFile(feature_path) as archive:
+            names = set(archive.namelist())
+            bad_member = archive.testzip()
+    except (OSError, zipfile.BadZipFile, zlib.error) as exc:
+        raise ValueError(f"invalid PyTorch archive {feature_path}: {exc}") from exc
+    if not any(name == "data.pkl" or name.endswith("/data.pkl") for name in names):
+        raise ValueError(f"invalid PyTorch archive {feature_path}: missing data.pkl")
+    if bad_member is not None:
+        raise ValueError(
+            f"invalid PyTorch archive {feature_path}: CRC mismatch in {bad_member}"
+        )
 
 
 class LocalFeatureStore(FeatureStore):

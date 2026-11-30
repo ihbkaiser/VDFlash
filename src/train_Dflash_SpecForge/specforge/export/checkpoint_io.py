@@ -90,8 +90,8 @@ def apply_legacy_rope_scaling(output_dir: str) -> bool:
     return True
 
 
-def resolve_training_state(checkpoint_path: str) -> Dict[str, Any]:
-    """Load the runtime training state from any checkpoint-shaped path.
+def resolve_training_state_path(checkpoint_path: str) -> str:
+    """Resolve any supported checkpoint-shaped path to its state file.
 
     Accepts a ``training_state.pt`` file, a ``{run_id}-step{N}`` checkpoint
     directory, or a run ``output_dir`` (resolved through its run-scoped
@@ -102,10 +102,10 @@ def resolve_training_state(checkpoint_path: str) -> Dict[str, Any]:
     if path.startswith("file://"):
         path = path[len("file://") :]
     if os.path.isfile(path):
-        return torch.load(path, map_location="cpu", weights_only=False)
+        return os.path.realpath(path)
     state_file = os.path.join(path, STATE_FILE)
     if os.path.isfile(state_file):
-        return torch.load(state_file, map_location="cpu", weights_only=False)
+        return os.path.realpath(state_file)
     latest = [
         link
         for link in sorted(glob.glob(os.path.join(path, "*-latest")))
@@ -118,11 +118,7 @@ def resolve_training_state(checkpoint_path: str) -> Dict[str, Any]:
             f"{{run_id}}-step{{N}} checkpoint directory explicitly"
         )
     if latest:
-        return torch.load(
-            os.path.join(os.path.realpath(latest[0]), STATE_FILE),
-            map_location="cpu",
-            weights_only=False,
-        )
+        return os.path.realpath(os.path.join(os.path.realpath(latest[0]), STATE_FILE))
     # no `{run_id}-latest` pointer (e.g. symlink-free filesystem): fall back to
     # the highest step directory, mirroring CheckpointManager.latest_dir().
     steps = []
@@ -132,13 +128,18 @@ def resolve_training_state(checkpoint_path: str) -> Dict[str, Any]:
             steps.append((int(m.group(1)), cand))
     if steps:
         best = max(steps)[1]
-        return torch.load(
-            os.path.join(best, STATE_FILE), map_location="cpu", weights_only=False
-        )
+        return os.path.realpath(os.path.join(best, STATE_FILE))
     raise FileNotFoundError(
         f"{checkpoint_path!r} is not a training_state.pt, a checkpoint directory, "
         f"or an output_dir with a '{{run_id}}-latest' pointer / step directories"
     )
+
+
+def resolve_training_state(checkpoint_path: str) -> Dict[str, Any]:
+    """Load runtime state using the same resolution exposed for fingerprints."""
+
+    state_path = resolve_training_state_path(checkpoint_path)
+    return torch.load(state_path, map_location="cpu", weights_only=False)
 
 
 def materialize_draft(
@@ -146,6 +147,8 @@ def materialize_draft(
     draft_config_path: str,
     *,
     vocab_mapping_path: Optional[str] = None,
+    target_model_path: Optional[str] = None,
+    target_model_revision: Optional[str] = None,
 ):
     """Build the draft model and load the checkpoint's draft weights into it.
 
@@ -158,6 +161,81 @@ def materialize_draft(
     from specforge.modeling.auto import AutoDraftModel, AutoDraftModelConfig
 
     draft_config = AutoDraftModelConfig.from_file(draft_config_path)
+    method_config = getattr(draft_config, "dflash_config", None) or {}
+    if (
+        isinstance(method_config, dict)
+        and method_config.get("conditioning_type") == "modality_specific"
+    ):
+        metadata = state.get("dflash_hidden_state_metadata")
+        if not isinstance(metadata, dict):
+            raise ValueError(
+                "Sparrow checkpoint has no modality-specific hidden-state metadata"
+            )
+        expected_metadata = {
+            "conditioning_type": "modality_specific",
+            "projector_type": method_config.get("projector_type"),
+            "target_layer_ids": list(method_config.get("text_target_layer_ids", ())),
+            "text_target_layer_ids": list(method_config.get("text_target_layer_ids", ())),
+            "visual_target_layer_ids": list(
+                method_config.get("visual_target_layer_ids", ())
+            ),
+            "feature_layout": "modality_specific_token_packed_v1",
+        }
+        for key, expected in expected_metadata.items():
+            saved = metadata.get(key)
+            if isinstance(saved, tuple):
+                saved = list(saved)
+            if saved != expected:
+                raise ValueError(
+                    "Sparrow checkpoint hidden-state metadata mismatch for "
+                    f"{key}: checkpoint={saved!r}, config={expected!r}"
+                )
+        expected_block_size = getattr(draft_config, "block_size", None)
+        if state.get("dflash_block_size") != expected_block_size:
+            raise ValueError(
+                "Sparrow checkpoint DFlash block_size mismatch: "
+                f"checkpoint={state.get('dflash_block_size')!r}, "
+                f"config={expected_block_size!r}"
+            )
+        if target_model_revision is not None:
+            saved_revision = metadata.get("target_model_revision")
+            if saved_revision != target_model_revision:
+                raise ValueError(
+                    "Sparrow checkpoint target_model_revision mismatch: "
+                    f"checkpoint={saved_revision!r}, target={target_model_revision!r}"
+                )
+            try:
+                saved_provenance = dict(
+                    state.get("specforge_model_provenance") or ()
+                )
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "Sparrow checkpoint does not record target model provenance"
+                ) from exc
+            if saved_provenance.get("target_revision") != target_model_revision:
+                raise ValueError(
+                    "Sparrow checkpoint model provenance target revision mismatch: "
+                    f"checkpoint={saved_provenance.get('target_revision')!r}, "
+                    f"target={target_model_revision!r}"
+                )
+        if target_model_path is not None:
+            from specforge.training.provenance import model_source_identity
+
+            try:
+                saved_provenance = dict(
+                    state.get("specforge_model_provenance") or ()
+                )
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "Sparrow checkpoint does not record target model provenance"
+                ) from exc
+            expected_identity = model_source_identity(target_model_path)
+            if saved_provenance.get("target_model") != expected_identity:
+                raise ValueError(
+                    "Sparrow checkpoint target model identity mismatch: "
+                    f"checkpoint={saved_provenance.get('target_model')!r}, "
+                    f"target={expected_identity!r}"
+                )
     model = AutoDraftModel.from_config(draft_config, torch_dtype=torch.bfloat16)
     missing, unexpected = model.load_state_dict(state["draft_state_dict"], strict=False)
     if unexpected:
@@ -184,6 +262,7 @@ def materialize_draft(
 __all__ = [
     "apply_legacy_rope_scaling",
     "resolve_training_state",
+    "resolve_training_state_path",
     "materialize_draft",
     "STATE_FILE",
 ]

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from functools import partial
 
 import torch
 
 from specforge.algorithms.common.collation import pad_and_concatenate_features
 from specforge.data.loss_mask import has_consecutive_supervised_tokens
+from specforge.hidden_state import validate_raw10_hidden_state_record
 
 NORMALIZER_ID = "dflash_family_offline_v1"
 QWEN25VL_NORMALIZER_ID = "dflash_qwen25vl_offline_v1"
@@ -35,6 +37,23 @@ def _normalize_hidden_states(
             f"[1, seq, width], got {tuple(hidden_states.shape)}"
         )
     return hidden_states[:max_len].unsqueeze(0)
+
+
+def _layer_id_tuple(values, *, field_name: str) -> tuple[int, ...]:
+    if not isinstance(values, Sequence) or isinstance(values, (str, bytes)):
+        raise ValueError(f"{field_name} must be a sequence of five layer IDs")
+    if len(values) != 5:
+        raise ValueError(f"{field_name} must contain exactly five IDs")
+    layer_ids = []
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{field_name} must contain integer layer IDs")
+        layer_ids.append(value)
+    if len(set(layer_ids)) != 5 or tuple(sorted(layer_ids)) != tuple(layer_ids):
+        raise ValueError(f"{field_name} must contain unique ascending layer IDs")
+    if layer_ids[0] < 0:
+        raise ValueError(f"{field_name} must contain non-negative layer IDs")
+    return tuple(layer_ids)
 
 
 def normalize_offline_sample(raw, max_len: int):
@@ -97,8 +116,36 @@ def normalize_dspark_offline_sample(raw, max_len: int):
     }
 
 
-def normalize_qwen25vl_offline_sample(raw, max_len: int, **_topology):
+def normalize_qwen25vl_offline_sample(
+    raw,
+    max_len: int,
+    *,
+    modality_specific: bool = False,
+    expected_feature_dim: int | None = None,
+    capture_layer_ids: Sequence[int] | None = None,
+    visual_target_layer_ids: Sequence[int] | None = None,
+    text_target_layer_ids: Sequence[int] | None = None,
+    **_topology,
+):
     """Normalize DFlash features carrying Qwen2.5-VL 3-axis positions."""
+
+    if capture_layer_ids is not None:
+        raw_hidden = raw.get("hidden_states")
+        if not torch.is_tensor(raw_hidden) or raw_hidden.ndim != 2:
+            raise ValueError("raw10 hidden_states must have shape [sequence, channels]")
+        if expected_feature_dim is not None:
+            if expected_feature_dim <= 0 or expected_feature_dim % 5:
+                raise ValueError("expected_feature_dim must equal five hidden-state layers")
+            raw_hidden_size = expected_feature_dim // 5
+        else:
+            if raw_hidden.shape[-1] % 10:
+                raise ValueError("raw10 hidden width is not divisible by ten layers")
+            raw_hidden_size = raw_hidden.shape[-1] // 10
+        validate_raw10_hidden_state_record(
+            raw,
+            capture_layer_ids=capture_layer_ids,
+            hidden_size=raw_hidden_size,
+        )
 
     normalized = normalize_offline_sample(raw, max_len)
     position_ids = raw.get("position_ids")
@@ -131,6 +178,106 @@ def normalize_qwen25vl_offline_sample(raw, max_len: int, **_topology):
             f"position_ids={position_ids.shape[-1]}"
         )
     result = {**normalized, "position_ids": position_ids}
+    if modality_specific:
+        visual_token_mask = raw.get("visual_token_mask")
+        if visual_token_mask is None:
+            raise KeyError("modality-specific features require visual_token_mask")
+        if visual_token_mask.dtype != torch.bool:
+            raise ValueError("visual_token_mask must have boolean dtype")
+        if visual_token_mask.dim() == 2:
+            if visual_token_mask.shape[0] != 1:
+                raise ValueError(
+                    "visual_token_mask must have shape [seq] or [1, seq], "
+                    f"got {tuple(visual_token_mask.shape)}"
+                )
+            visual_token_mask = visual_token_mask.squeeze(0)
+        elif visual_token_mask.dim() != 1:
+            raise ValueError(
+                "visual_token_mask must have shape [seq] or [1, seq], "
+                f"got {tuple(visual_token_mask.shape)}"
+            )
+        visual_token_mask = visual_token_mask[:max_len].unsqueeze(0)
+        if visual_token_mask.shape[1] != expected_length:
+            raise ValueError(
+                "offline Qwen2.5-VL visual_token_mask length does not match "
+                f"input_ids: {visual_token_mask.shape[1]} != {expected_length}"
+            )
+        result["visual_token_mask"] = visual_token_mask
+    if capture_layer_ids is not None:
+        if not modality_specific:
+            raise ValueError("raw10 features require modality_specific conditioning")
+        if visual_target_layer_ids is None or text_target_layer_ids is None:
+            raise ValueError("raw10 features require visual and text target layer IDs")
+        capture_ids = tuple(capture_layer_ids)
+        if len(capture_ids) != 10 or any(
+            isinstance(layer_id, bool) or not isinstance(layer_id, int)
+            for layer_id in capture_ids
+        ):
+            raise ValueError("capture_layer_ids must contain ten integer layer IDs")
+        if (
+            len(set(capture_ids)) != 10
+            or tuple(sorted(capture_ids)) != capture_ids
+            or capture_ids[0] < 0
+        ):
+            raise ValueError("capture_layer_ids must contain ten unique ascending layer IDs")
+        visual_ids = _layer_id_tuple(
+            visual_target_layer_ids, field_name="visual_target_layer_ids"
+        )
+        text_ids = _layer_id_tuple(
+            text_target_layer_ids, field_name="text_target_layer_ids"
+        )
+        if set(visual_ids).intersection(text_ids):
+            raise ValueError("visual and text target layer IDs must be disjoint")
+        requested_ids = set((*visual_ids, *text_ids))
+        if not requested_ids.issubset(capture_ids):
+            raise ValueError(
+                "capture_layer_ids do not contain all requested visual/text layers"
+            )
+
+        raw_hidden = normalized["hidden_states"]
+        if expected_feature_dim is not None:
+            if expected_feature_dim <= 0 or expected_feature_dim % 5:
+                raise ValueError("expected_feature_dim must equal five hidden-state layers")
+            hidden_size = expected_feature_dim // 5
+        else:
+            if raw_hidden.shape[-1] % len(capture_ids):
+                raise ValueError("raw10 hidden width is not divisible by capture layer count")
+            hidden_size = raw_hidden.shape[-1] // len(capture_ids)
+        expected_capture_width = len(capture_ids) * hidden_size
+        if raw_hidden.shape[-1] != expected_capture_width:
+            raise ValueError(
+                "raw10 hidden feature width mismatch: "
+                f"saved={raw_hidden.shape[-1]}, requested={expected_capture_width}"
+            )
+
+        layer_to_index = {layer_id: index for index, layer_id in enumerate(capture_ids)}
+        visual_features = torch.cat(
+            [
+                raw_hidden[..., layer_to_index[layer_id] * hidden_size : (layer_to_index[layer_id] + 1) * hidden_size]
+                for layer_id in visual_ids
+            ],
+            dim=-1,
+        )
+        text_features = torch.cat(
+            [
+                raw_hidden[..., layer_to_index[layer_id] * hidden_size : (layer_to_index[layer_id] + 1) * hidden_size]
+                for layer_id in text_ids
+            ],
+            dim=-1,
+        )
+        normalized["hidden_states"] = torch.where(
+            result["visual_token_mask"].to(device=raw_hidden.device).unsqueeze(-1),
+            visual_features,
+            text_features,
+        )
+
+    if expected_feature_dim is not None and normalized["hidden_states"].shape[-1] != expected_feature_dim:
+        raise ValueError(
+            "offline Qwen2.5-VL hidden feature width mismatch: "
+            f"saved={normalized['hidden_states'].shape[-1]}, "
+            f"requested={expected_feature_dim}"
+        )
+    result["hidden_states"] = normalized["hidden_states"]
     cached_keys = ("cached_anchors", "cached_block_keep_mask", "cached_teacher_output", "cached_visual_keep_mask")
     if any(key in raw for key in cached_keys):
         if not all(key in raw for key in cached_keys):
@@ -149,6 +296,7 @@ def build_offline_reader(
     ttt_length,
     max_len,
     feature_keys=("input_ids", "loss_mask", "hidden_states"),
+    feature_files=None,
 ):
     # Transitional runtime import; the composition root will inject this port.
     from specforge.runtime.data_plane.offline_reader import OfflineManifestReader
@@ -161,6 +309,7 @@ def build_offline_reader(
         target_repr=None,
         ttt_length=ttt_length,
         max_len=max_len,
+        feature_files=feature_files,
     )
 
 
@@ -199,8 +348,16 @@ def build_dspark_offline_normalizer(max_len, **_topology):
     return partial(normalize_dspark_offline_sample, max_len=max_len)
 
 
-def build_qwen25vl_offline_normalizer(max_len, **_topology):
-    return partial(normalize_qwen25vl_offline_sample, max_len=max_len)
+def build_qwen25vl_offline_normalizer(
+    max_len, *, modality_specific=False, expected_feature_dim=None, **_topology
+):
+    return partial(
+        normalize_qwen25vl_offline_sample,
+        max_len=max_len,
+        modality_specific=modality_specific,
+        expected_feature_dim=expected_feature_dim,
+        **_topology,
+    )
 
 
 def build_collator():
@@ -218,7 +375,7 @@ def build_collator():
     return collate
 
 
-def build_qwen25vl_collator():
+def build_qwen25vl_collator(*, modality_specific=False):
     """Collate DFlash features with [axes, batch, sequence] positions."""
 
     def collate(features):
@@ -246,6 +403,14 @@ def build_qwen25vl_collator():
                 [pad(item["position_ids"], 2) for item in features], dim=1
             ),
         }
+        if modality_specific:
+            if not all("visual_token_mask" in item for item in features):
+                raise ValueError(
+                    "modality-specific batches require visual_token_mask on every sample"
+                )
+            batch["visual_token_mask"] = torch.cat(
+                [pad(item["visual_token_mask"], 1) for item in features], dim=0
+            )
         cached_keys = ("cached_anchors", "cached_block_keep_mask", "cached_teacher_output", "cached_visual_keep_mask")
         if any("cached_anchors" in item for item in features):
             if not all(all(key in item for key in cached_keys) for item in features):

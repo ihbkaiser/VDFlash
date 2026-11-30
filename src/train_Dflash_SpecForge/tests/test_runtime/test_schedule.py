@@ -209,6 +209,25 @@ class TestResolveTotalSteps(unittest.TestCase):
             max_steps=2,
         )
 
+    def test_sparrow_pilot_3968_records_forms_complete_global_batch_windows(self):
+        for world_size in (1, 2, 4, 8):
+            with self.subTest(world_size=world_size):
+                validate_fixed_accumulation_plan(
+                    num_samples=3968 // world_size,
+                    batch_size=2,
+                    accumulation_steps=64 // (world_size * 2),
+                    num_epochs=1,
+                    max_steps=None,
+                )
+                with self.assertRaisesRegex(ValueError, "incomplete gradient accumulation"):
+                    validate_fixed_accumulation_plan(
+                        num_samples=4000 // world_size,
+                        batch_size=2,
+                        accumulation_steps=64 // (world_size * 2),
+                        num_epochs=1,
+                        max_steps=None,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

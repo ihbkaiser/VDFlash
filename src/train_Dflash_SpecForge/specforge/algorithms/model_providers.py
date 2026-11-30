@@ -75,6 +75,32 @@ def _warm_start(
         return
     from specforge.training.model_loading import warm_start_draft_model
 
+    warm_start_contract = {}
+    dflash_config = getattr(draft_config, "dflash_config", None) or {}
+    if (
+        cfg.training.strategy == "dflash"
+        and isinstance(dflash_config, dict)
+        and dflash_config.get("conditioning_type") == "modality_specific"
+    ):
+        from specforge.modeling.target.target_utils import load_target_config
+        from specforge.training.provenance import model_source_identity
+
+        target_config = load_target_config(
+            cfg.model.target_model_path,
+            cache_dir=cfg.model.cache_dir,
+            trust_remote_code=cfg.model.trust_remote_code,
+        )
+        block_size = getattr(draft_config, "block_size", None)
+        if not isinstance(block_size, int) or block_size <= 0:
+            raise ValueError("Sparrow draft config must declare a positive block_size")
+        warm_start_contract = {
+            "expected_source_phase": "phase1",
+            "expected_target_provenance": {
+                "target_model": model_source_identity(cfg.model.target_model_path),
+                "target_revision": getattr(target_config, "_commit_hash", None),
+            },
+            "expected_block_size": block_size,
+        }
     warm_start_draft_model(
         draft_model,
         cfg.model.draft_checkpoint_path,
@@ -82,6 +108,7 @@ def _warm_start(
         strategy=cfg.training.strategy,
         allow_missing_embedding=allow_missing_embedding,
         warm_start_mode=warm_start_mode,
+        **warm_start_contract,
         cache_dir=cfg.model.cache_dir,
         trust_remote_code=cfg.model.trust_remote_code,
     )
