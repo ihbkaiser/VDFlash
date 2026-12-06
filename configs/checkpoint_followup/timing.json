@@ -1,0 +1,34 @@
+{
+  "target_config": "configs/sparrow_e2_3b_eval/target_local_3b.json",
+  "calibration": "results/adaptive_retention_collection_20261120/calibration/calibration.jsonl",
+  "manifests": {
+    "vdc": "dataset/VideoDetailCaption/test.jsonl",
+    "videochair": "dataset/VideoChair/test.jsonl",
+    "vidhalluc": "dataset/VidHalluc/test.jsonl",
+    "mvbench": "results/infer/mvbench100_manifest_20260823/selected.jsonl"
+  },
+  "dataset_roots": {
+    "videochair": "dataset/VideoChair",
+    "vidhalluc": "dataset/VidHalluc",
+    "mvbench": "dataset/MVBench"
+  },
+  "models": {
+    "Balanced": {
+      "config": "configs/dflash_configs/balanced.json",
+      "checkpoint": "dataset/qwen25vl-3b-depth1-depth3/qwen25vl-3b-dflash-llava68k-h32-depth3-latest/training_state.pt"
+    },
+    "E2": {
+      "config": "artifacts/sparrow-version2/configs/qwen2.5-vl-3b-sparrow-e2.json",
+      "checkpoint": "artifacts/sparrow-version2/checkpoints/phase2/qwen25vl-3b-dflash-llava68k-sparrow-version2-sparrow-e2-d3/qwen25vl-3b-dflash-llava68k-sparrow-version2-sparrow-e2-d3-step6372/training_state.pt"
+    },
+    "Self-Distill": {
+      "config": "configs/dflash_configs/balanced.json",
+      "checkpoint": "artifacts/ihbkaiser_qwen25vl-3b-msd-checkpoints/extracted/visual10-1593-b200-batch4-accumfix-latest/training_state.pt"
+    },
+    "Smatched": {
+      "config": "configs/dflash_configs/balanced.json",
+      "checkpoint": "artifacts/outputs-sparrow-dflash-3b/outputs/phase2/qwen25vl-3b-dflash-llava68k-sparrow-smatched-depth3/qwen25vl-3b-dflash-llava68k-sparrow-smatched-depth3-step6372/training_state.pt"
+    }
+  },
+  "video_root": "dataset/VideoDetailCaption"
+}

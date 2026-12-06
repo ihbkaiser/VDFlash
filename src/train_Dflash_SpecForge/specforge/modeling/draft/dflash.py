@@ -821,7 +821,10 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         visual_retention: Optional[float] = None,
         visual_selector: str = "temporal_spatial",
         profile_timing: bool = False,
+        zero_visual: bool = False,
     ):
+        if zero_visual and visual_retention is not None:
+            raise ValueError("Zero keeps all visual positions and cannot be combined with retention")
         self.eval()
         num_input_tokens = input_ids.shape[1]
         max_length = num_input_tokens + max_new_tokens
@@ -946,7 +949,7 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         draft_prompt_positions = None
         retained_context_count = num_input_tokens
         visual_context_counts = None
-        if visual_retention is not None:
+        if visual_retention is not None or zero_visual:
             synchronize_target_device()
             selection_started = time.perf_counter()
             from specforge.algorithms.common.dflash_self_distill import (
@@ -971,7 +974,9 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
                         visual_token_ids.add(int(value))
             prompt_positions = position_ids[..., :num_input_tokens]
             sorted_visual_ids = sorted(visual_token_ids)
-            if visual_retention == 0.0:
+            if zero_visual:
+                context_keep_mask = torch.ones_like(input_ids, dtype=torch.bool)
+            elif visual_retention == 0.0:
                 context_keep_mask = torch.ones_like(input_ids, dtype=torch.bool)
                 for token_id in sorted_visual_ids:
                     context_keep_mask &= input_ids != int(token_id)
@@ -1003,9 +1008,16 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
                     visual_retained / visual_total if visual_total else 1.0
                 ),
             }
-            target_hidden = target_hidden.index_select(
-                1, draft_prompt_positions.to(target_hidden.device)
-            )
+            if zero_visual:
+                if not visual_total:
+                    raise ValueError("Zero requires visual tokens in the draft prompt")
+                target_hidden = target_hidden.masked_fill(
+                    target_visual_mask.to(target_hidden.device).unsqueeze(-1), 0
+                )
+            else:
+                target_hidden = target_hidden.index_select(
+                    1, draft_prompt_positions.to(target_hidden.device)
+                )
             if target_hidden_visual_mask is not None:
                 target_hidden_visual_mask = target_hidden_visual_mask.index_select(
                     1, draft_prompt_positions.to(target_hidden_visual_mask.device)

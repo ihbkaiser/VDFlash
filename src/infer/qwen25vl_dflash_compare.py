@@ -382,6 +382,17 @@ def _visual_token_mask(input_ids: torch.Tensor, target: Any) -> torch.Tensor:
     return visual_mask
 
 
+def _visual_ablation_layer_ids(draft: Any) -> list[int]:
+    """Return the hidden-state layer IDs packed for visual positions in ``draft``."""
+
+    layer_source = (
+        draft.visual_target_layer_ids
+        if getattr(draft, "conditioning_type", None) == "modality_specific"
+        else draft.target_layer_ids
+    )
+    return [int(value) for value in layer_source]
+
+
 def build_visual_hidden_ablation(
     input_ids: torch.Tensor,
     target: Any,
@@ -1690,7 +1701,10 @@ class InstrumentedDFlashDecoder:
             transform_length = accepted + 1 if distribution_capture else None
             sequential_verify = (
                 sequential_target_verify
-                or (retention_replay_sink is not None and self.attention_selector is None)
+                or (
+                    (distribution_capture or retention_replay_sink is not None)
+                    and self.attention_selector is None
+                )
             )
             if sequential_verify:
                 # Match the single-token target forwards used to construct the
@@ -3074,9 +3088,7 @@ def run_comparison(args: argparse.Namespace) -> dict[str, Any]:
                 ) = build_visual_hidden_ablation(
                     prompt.inputs["input_ids"],
                     target,
-                    selected_layer_ids=[
-                        int(value) for value in draft.target_layer_ids
-                    ],
+                    selected_layer_ids=_visual_ablation_layer_ids(draft),
                     removed_layer_ids=requested_ablation_layers,
                     mode=requested_ablation_mode,
                 )

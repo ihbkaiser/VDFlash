@@ -79,6 +79,37 @@ Tổng hợp các repository và checkpoint trên Hugging Face phục vụ các 
     --local-dir artifacts/ihbkaiser_qwen25vl-3b-msd-checkpoints/
   ```
 
+### 1.5. DFlash Sparrow-Smatched (Depth 3, IVSB + Recursive)
+
+* **Repository:** [`ihbkaiser/qwen25vl-3b-msd-checkpoints`](https://huggingface.co/datasets/ihbkaiser/qwen25vl-3b-msd-checkpoints)
+* **File archive:** [`outputs-sparrow-dflash-3b.tar.gz`](https://huggingface.co/datasets/ihbkaiser/qwen25vl-3b-msd-checkpoints/blob/main/outputs-sparrow-dflash-3b.tar.gz) (`repo_type=dataset`, ~17.74 GiB)
+* **Mô hình nền:** `Qwen/Qwen2.5-VL-3B-Instruct`
+* **Checkpoint đã đánh giá:** Phase 2, LLaVA-68K, `step 6372` (epoch 6):
+  `outputs/phase2/qwen25vl-3b-dflash-llava68k-sparrow-smatched-depth3/qwen25vl-3b-dflash-llava68k-sparrow-smatched-depth3-step6372/training_state.pt` (3,530,855,067 bytes)
+* **Cấu hình:** DFlash depth 3, uniform target layers `[1, 9, 17, 25, 33]`, `block_size=16`; `dflash_sparrow=True`, `dflash_sparrow_ivsb=True` (layer 17), `dflash_sparrow_recursive_steps=1` (weight 1.0). Archive không kèm `draft_config_phase2-sparrow-depth3.json`; nạp `strict=True` với `configs/dflash_configs/balanced.json` (đã kiểm tra: không thiếu/thừa key, 252,199,680 tham số, provenance target khớp).
+* **Lệnh tải mẫu:**
+  ```bash
+  hf download ihbkaiser/qwen25vl-3b-msd-checkpoints \
+    outputs-sparrow-dflash-3b.tar.gz \
+    --repo-type dataset \
+    --local-dir artifacts/
+  ```
+
+### 1.6. DFlash Sparrow-E2 (Depth 3)
+
+* **Repository:** [`ihbkaiser/qwen25vl-3b-msd-checkpoints`](https://huggingface.co/datasets/ihbkaiser/qwen25vl-3b-msd-checkpoints)
+* **File archive:** [`sparrow-version2-checkpoints.zip`](https://huggingface.co/datasets/ihbkaiser/qwen25vl-3b-msd-checkpoints/blob/main/sparrow-version2-checkpoints.zip) (`repo_type=dataset`)
+* **Mô hình nền:** `Qwen/Qwen2.5-VL-3B-Instruct`
+* **Checkpoint đã đánh giá:** Phase 2, LLaVA-68K, `step6372`.
+* **Đường dẫn local dùng trong runner:** `artifacts/sparrow-version2/checkpoints/phase2/qwen25vl-3b-dflash-llava68k-sparrow-version2-sparrow-e2-d3/qwen25vl-3b-dflash-llava68k-sparrow-version2-sparrow-e2-d3-step6372/training_state.pt`
+* **Lệnh tải mẫu:**
+  ```bash
+  hf download ihbkaiser/qwen25vl-3b-msd-checkpoints \
+    sparrow-version2-checkpoints.zip \
+    --repo-type dataset \
+    --local-dir artifacts/
+  ```
+
 ---
 
 ## 2. DSpark 3-Layer Checkpoints

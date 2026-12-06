@@ -403,6 +403,59 @@ class TestExporters(unittest.TestCase):
         with self.assertRaises(ValueError):
             _serving_state({"fc.weight": torch.zeros(1)}, {})
 
+    def test_portable_target_provenance_accepts_moved_snapshot_and_rejects_changes(self):
+        from specforge.training.provenance import (
+            model_source_identities_compatible,
+            portable_model_source_identity,
+        )
+
+        saved = (
+            "directory-stat-v2",
+            "/workspace/b200/Qwen2.5-VL-3B-Instruct",
+            (
+                ("sha256", "config.json", 1373, "abc123"),
+                ("sha256", "generation_config.json", 216, "gen456"),
+                ("stat", "model-00001.safetensors", 512, 100),
+                ("stat", "model-00002.safetensors", 512, 200),
+            ),
+        )
+        moved_local = (
+            "directory-stat-v2",
+            "/home/hust/local/Qwen2.5-VL-3B-Instruct",
+            (
+                ("sha256", "config.json", 1373, "abc123"),
+                ("sha256", "generation_config.json", 216, "gen456"),
+                ("stat", "model-00001.safetensors", 512, 999),
+                ("stat", "model-00002.safetensors", 512, 888),
+            ),
+        )
+        self.assertEqual(
+            portable_model_source_identity(saved),
+            portable_model_source_identity(moved_local),
+        )
+        self.assertTrue(model_source_identities_compatible(saved, moved_local))
+
+        changed_config = (
+            moved_local[0],
+            moved_local[1],
+            (
+                ("sha256", "config.json", 1373, "different"),
+                *moved_local[2][1:],
+            ),
+        )
+        self.assertFalse(model_source_identities_compatible(saved, changed_config))
+
+        changed_shard_size = (
+            moved_local[0],
+            moved_local[1],
+            (
+                *moved_local[2][:2],
+                ("stat", "model-00001.safetensors", 513, 999),
+                moved_local[2][3],
+            ),
+        )
+        self.assertFalse(model_source_identities_compatible(saved, changed_shard_size))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

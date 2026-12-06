@@ -199,6 +199,17 @@ class AutoLoaderRegistryTest(unittest.TestCase):
             (1, model.block_size - 1, model.config.hidden_size),
         )
 
+    def test_dspark_replay_logits_follow_native_greedy_markov_path(self):
+        path = _write(TINY_DSPARK)
+        self.addCleanup(os.unlink, path)
+        model = AutoDraftModel.from_config(AutoDraftModelConfig.from_file(path))
+        target = SimpleNamespace(lm_head=torch.nn.Linear(model.config.hidden_size, 256))
+        hidden = torch.randn(1, model.block_size, model.config.hidden_size)
+        block = torch.tensor([[7, 0, 0, 0]])
+        replay_logits = model._compute_draft_logits(target, hidden, block)
+        native_ids = model._sample_draft_tokens(target, hidden, block)
+        torch.testing.assert_close(replay_logits.argmax(dim=-1), native_ids)
+
     def test_from_config_builds_domino_as_explicit_draft(self):
         path = _write(TINY_DOMINO)
         self.addCleanup(os.unlink, path)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import gzip
 import json
 import math
 from pathlib import Path
@@ -96,7 +97,10 @@ def _bootstrap(values: list[float], *, seed: int, replicates: int = 2000) -> dic
 def _valid_row(row: dict[str, Any]) -> bool:
     return bool(
         row.get("status") in {"ok", "mismatch"}
-        and row.get("capture_and_timing_outputs_match") is True
+        and (
+            row.get("capture_and_timing_outputs_match") is True
+            or row.get("timing_repeat_skipped") is True
+        )
         and (row.get("attention_capture") or {}).get("record_count", 0) > 0
         and (row.get("attention_capture") or {}).get("shards")
     )
@@ -325,8 +329,12 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
     _attach_reference_quality(all_rows, _manifest_references(run_dir))
     cases_by_id = {str(row["row_id"]): row for row in valid_rows}
     attention_file = analysis_dir / "attention_forward_summaries.jsonl"
-    attention_file.unlink(missing_ok=True)
-    attention_handle = attention_file.open("w", encoding="utf-8")
+    if getattr(args, "compress_forward", False):
+        attention_file = attention_file.with_suffix(".jsonl.gz")
+        attention_handle = gzip.open(attention_file, "wt", encoding="utf-8", compresslevel=1)
+    else:
+        attention_handle = attention_file.open("w", encoding="utf-8")
+    forward_count = 0
     case_accumulators: dict[str, dict[str, Any]] = {}
     unique_shards: dict[str, dict[str, Any]] = {}
     malformed_records: list[dict[str, Any]] = []
@@ -382,6 +390,7 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
                     continue
                 attention_record_formats["raw"] += 1
             attention_handle.write(json.dumps(summary, ensure_ascii=False, separators=(",", ":")) + "\n")
+            forward_count += 1
             accumulator = case_accumulators.setdefault(
                 case_id,
                 {
@@ -593,7 +602,7 @@ def analyze(args: argparse.Namespace) -> dict[str, Any]:
         "unexpected_rows": unexpected_rows,
         "attention_shards_referenced": len(unique_shards),
         "attention_shards_verified": verified_shards,
-        "attention_summary_records": sum(1 for _ in attention_file.open(encoding="utf-8")) if attention_file.is_file() else 0,
+        "attention_summary_records": forward_count,
         "attention_record_formats": attention_record_formats,
         "case_attention_summaries": len(case_summaries),
         "bootstrap_replicates": 2000,
@@ -617,6 +626,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-sha256", dest="verify_sha256", action="store_false")
     parser.set_defaults(verify_sha256=True)
     parser.add_argument("--require-complete", action="store_true")
+    parser.add_argument("--compress-forward", action="store_true")
     return parser
 
 

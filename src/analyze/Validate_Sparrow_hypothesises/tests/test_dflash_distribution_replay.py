@@ -269,3 +269,62 @@ def test_distribution_replay_normalizes_an_unpinned_target_revision(tmp_path):
             json.dumps({**base, "target_model_revision": value}), encoding="utf-8"
         )
         assert replay._load_config(config_path).target_model_revision is None
+
+
+def test_validate_draft_layer_contract_accepts_portable_target_snapshot_and_rejects_modified(
+    tmp_path,
+):
+    from specforge.training.provenance import model_source_identity
+
+    snapshot_a = tmp_path / "snap_a"
+    snapshot_b = tmp_path / "snap_b"
+    for snap in (snapshot_a, snapshot_b):
+        snap.mkdir()
+        (snap / "config.json").write_text('{"model_type":"qwen2_5_vl"}', encoding="utf-8")
+        (snap / "generation_config.json").write_text("{}", encoding="utf-8")
+        (snap / "model.safetensors").write_bytes(b"weights-payload")
+
+    saved_identity = model_source_identity(str(snapshot_a))
+    config_path = tmp_path / "draft.json"
+    method = {
+        "conditioning_type": "modality_specific",
+        "projector_type": "fixed_mean",
+        "target_layer_ids": [26, 28, 30, 32, 34],
+        "text_target_layer_ids": [26, 28, 30, 32, 34],
+        "visual_target_layer_ids": [13, 15, 17, 19, 21],
+    }
+    config_path.write_text(json.dumps({"dflash_config": method}), encoding="utf-8")
+    draft = SimpleNamespace(
+        conditioning_type="modality_specific",
+        projector_type="fixed_mean",
+        target_layer_ids=method["target_layer_ids"],
+        text_target_layer_ids=method["text_target_layer_ids"],
+        visual_target_layer_ids=method["visual_target_layer_ids"],
+    )
+    checkpoint_state = {
+        "dflash_hidden_state_metadata": {
+            **method,
+            "feature_layout": "modality_specific_token_packed_v1",
+            "target_model_fingerprint": "remote-b200-fp",
+        },
+        "specforge_model_provenance": {"target_model": saved_identity},
+    }
+
+    contract = replay._validate_draft_layer_contract(
+        draft,
+        config_path,
+        checkpoint_state=checkpoint_state,
+        expected_target_model_fingerprint="local-fp",
+        expected_target_model_path=snapshot_b,
+    )
+    assert contract["visual_target_layer_ids"] == [13, 15, 17, 19, 21]
+
+    (snapshot_b / "config.json").write_text('{"model_type":"changed"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="target_model_fingerprint"):
+        replay._validate_draft_layer_contract(
+            draft,
+            config_path,
+            checkpoint_state=checkpoint_state,
+            expected_target_model_fingerprint="local-fp",
+            expected_target_model_path=snapshot_b,
+        )

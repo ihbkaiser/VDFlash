@@ -120,6 +120,61 @@ def model_source_identity(path: Optional[str]) -> Any:
     return ("directory-stat-v2", expanded, files)
 
 
+def portable_model_source_identity(identity: Any) -> Any:
+    """Drop mount path and shard mtime while preserving descriptor SHA-256 and shard sizes."""
+
+    if identity is None:
+        return None
+    if not isinstance(identity, (tuple, list)) or not identity:
+        return identity
+    kind = identity[0]
+    if kind == "reference":
+        return tuple(identity)
+
+    def normalize_record(record: Any) -> tuple[Any, ...]:
+        rec = tuple(record)
+        if rec and rec[0] == "sha256":
+            return rec
+        if rec and rec[0] == "stat" and len(rec) >= 3:
+            # ("stat", filename, size, mtime_ns[, ...]) -> ("size", filename, size)
+            return ("size", rec[1], rec[2])
+        return rec
+
+    if kind in {"directory-stat-v2", _LEGACY_STAT_V1_FORMAT.replace("stat", "directory-stat")} and len(identity) == 3:
+        return (
+            "directory-portable-v1",
+            tuple(normalize_record(record) for record in identity[2]),
+        )
+    if kind in {"file-stat-v2", "file-stat-v1"} and len(identity) == 3:
+        return ("file-portable-v1", normalize_record(identity[2]))
+    return tuple(identity)
+
+
+def model_source_identities_compatible(saved: Any, current: Any) -> bool:
+    """Compare two target/source identities across exact and cross-machine portable forms."""
+
+    if saved == current:
+        return True
+    if saved is None or current is None:
+        return False
+    portable_saved = portable_model_source_identity(saved)
+    portable_current = portable_model_source_identity(current)
+    if portable_saved != portable_current or not isinstance(portable_saved, tuple):
+        return False
+    kind = portable_saved[0] if portable_saved else None
+    if kind == "directory-portable-v1" and len(portable_saved) == 2:
+        # Require at least one weight-shard size record so pathless comparison
+        # applies to real model snapshots rather than stub config-only dirs.
+        return any(
+            isinstance(entry, tuple) and entry and entry[0] == "size"
+            for entry in portable_saved[1]
+        )
+    if kind == "file-portable-v1" and len(portable_saved) == 2:
+        entry = portable_saved[1]
+        return isinstance(entry, tuple) and bool(entry) and entry[0] == "size"
+    return True
+
+
 def _legacy_model_source_identity_uncached(path: Optional[str]) -> Any:
     """Reproduce the pre-stat-v1 identity byte-for-byte."""
 
@@ -432,5 +487,7 @@ __all__ = [
     "legacy_model_source_identity",
     "model_provenance_for_resume_comparison",
     "model_resume_provenance",
+    "model_source_identities_compatible",
     "model_source_identity",
+    "portable_model_source_identity",
 ]

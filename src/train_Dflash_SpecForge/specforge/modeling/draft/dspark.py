@@ -342,6 +342,24 @@ class DSparkDraftModel(DFlashDraftModel):
         )
         return sampled_tokens
 
+    def _compute_draft_logits(
+        self,
+        target: nn.Module,
+        draft_hidden: torch.Tensor,
+        block_output_ids: torch.LongTensor,
+    ) -> torch.Tensor:
+        """Return greedy-path Markov-corrected logits for generation and replay."""
+        base_logits = super()._compute_draft_logits(target, draft_hidden, block_output_ids)
+        if self.markov_head is None:
+            return base_logits
+        proposal_hidden = draft_hidden[:, -self.block_size + 1 :, :]
+        _, corrected_logits = self.markov_head.sample_block_tokens(
+            base_logits,
+            first_prev_token_ids=block_output_ids[:, 0],
+            hidden_states=proposal_hidden,
+        )
+        return corrected_logits
+
     def _init_draft_head(self, config, dflash_config: dict) -> None:
         self.markov_head = build_markov_head(config, dflash_config)
         confidence_alpha = float(dflash_config.get("confidence_head_alpha", 0.0) or 0.0)

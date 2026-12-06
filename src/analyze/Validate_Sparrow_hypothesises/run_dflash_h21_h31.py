@@ -519,7 +519,19 @@ def _run_one(
     sequence_length = int(prompt.inputs["input_ids"].shape[1])
     visual_condition = str(condition["visual_condition"])
     retention = float(condition["retention_percentage"])
-    keep_mask = build_visual_keep_mask(sequence_length, visual_positions, retention)
+    selector = getattr(args, "visual_selector", "prefix")
+    if selector == "temporal_spatial" and 0 < retention < 100:
+        from specforge.algorithms.common.dflash_self_distill import build_visual_context_keep_mask
+        from src.infer.qwen25vl_dflash_compare import _compute_position_ids
+
+        ids = prompt.inputs["input_ids"]
+        visual_ids = ids[0, visual_positions].unique().tolist()
+        keep_mask = build_visual_context_keep_mask(
+            ids, _compute_position_ids(target, prompt.inputs),
+            visual_token_ids=visual_ids, retention=retention / 100, selector=selector,
+        )[0].cpu()
+    else:
+        keep_mask = build_visual_keep_mask(sequence_length, visual_positions, retention)
     prefill_transform = None
     context_keep_mask = None
     if visual_condition == "zero":

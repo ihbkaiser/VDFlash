@@ -45,6 +45,7 @@ class ArmSpec:
     model_key: str  # "base" or "distill"
     visual_retention: float | None  # None => full visual (100%)
     visual_selector: str  # "temporal_spatial" or "prefix"
+    zero_visual: bool = False
 
 
 @dataclass(frozen=True)
@@ -64,14 +65,14 @@ def parse_arm_spec(raw: str) -> ArmSpec:
     parts = raw.split(":")
     if len(parts) != 4:
         raise ValueError(
-            f"Invalid arm spec {raw!r}; expected NAME:MODEL:full|FLOAT:temporal_spatial|prefix"
+            f"Invalid arm spec {raw!r}; expected NAME:MODEL:full|zero|FLOAT:temporal_spatial|prefix"
         )
     name, model_key, retention_raw, selector = parts
     if not _valid_variant_name(name):
         raise ValueError(f"Invalid arm name {name!r}")
     if not _valid_variant_name(model_key):
         raise ValueError(f"Invalid model key {model_key!r} in {raw!r}")
-    if retention_raw == "full":
+    if retention_raw in {"full", "zero"}:
         retention: float | None = None
     else:
         retention = float(retention_raw)
@@ -84,6 +85,7 @@ def parse_arm_spec(raw: str) -> ArmSpec:
         model_key=model_key,
         visual_retention=retention,
         visual_selector=selector,
+        zero_visual=retention_raw == "zero",
     )
 
 
@@ -634,6 +636,7 @@ def _evaluate_sample_all_arms(
                 visual_retention=arm.visual_retention,
                 visual_selector=arm.visual_selector,
                 profile_timing=True,
+                **({"zero_visual": True} if arm.zero_visual else {}),
             )
             _sync(device)
             spec_seconds = time.perf_counter() - spec_started
@@ -669,6 +672,7 @@ def _evaluate_sample_all_arms(
             "model_key": arm.model_key,
             "visual_retention_requested": arm.visual_retention,
             "visual_selector": arm.visual_selector,
+            **({"zero_visual": True} if arm.zero_visual else {}),
             "visual_tokens_retained": int(metrics.get("visual_tokens_retained", visual_count)),
             "visual_retention_actual": float(metrics.get("visual_retention_actual", 1.0)),
             "parity": bool(parity),
@@ -735,6 +739,16 @@ def _evaluate_sample_all_arms(
     }
 
 
+def _format_arm_progress_line(arms: list[ArmSpec], row: dict[str, Any]) -> str:
+    parts = []
+    for arm in arms:
+        arm_row = row["arms"][arm.name]
+        tau = arm_row.get("tau_effective")
+        tau_text = "n/a" if tau is None else f"{float(tau):.2f}"
+        parts.append(f"{arm.name}:tau={tau_text}/p={int(arm_row['parity'])}")
+    return " ".join(parts)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", choices=("vdc", "videochair", "vidhalluc", "mvbench"), required=True)
@@ -747,6 +761,7 @@ def main() -> int:
     parser.add_argument("--min-pixels", type=int, default=200704)
     parser.add_argument("--max-pixels", type=int, default=200704)
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--sample-ids", nargs="+", default=None)
     parser.add_argument("--target-config", required=True, type=Path)
     parser.add_argument("--draft-config", type=Path, default=None)
     parser.add_argument("--base-checkpoint", type=Path, default=None)
@@ -762,7 +777,7 @@ def main() -> int:
         "--arms",
         nargs="+",
         default=None,
-        metavar="NAME:MODEL:full|RETENTION:temporal_spatial|prefix",
+        metavar="NAME:MODEL:full|zero|RETENTION:temporal_spatial|prefix",
     )
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--max-new-tokens", type=int, default=128)
@@ -848,6 +863,10 @@ def main() -> int:
         max_pixels=args.max_pixels,
         limit=args.limit,
     )
+    if args.sample_ids is not None:
+        from scripts.plan_checkpoint_followup import select_records
+
+        records = select_records(records, args.sample_ids)
     if not records:
         raise ValueError("No evaluation records found")
     if args.max_new_tokens <= 0:
@@ -895,6 +914,7 @@ def main() -> int:
                 "model_key": arm.model_key,
                 "visual_retention": arm.visual_retention,
                 "visual_selector": arm.visual_selector,
+                **({"zero_visual": True} if arm.zero_visual else {}),
             }
             for arm in arms
         ],
@@ -937,6 +957,8 @@ def main() -> int:
         )
     )
 
+    if args.sample_ids is not None:
+        run_contract["sample_ids"] = sorted(args.sample_ids)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     samples_jsonl = args.output_dir / "samples.jsonl"
     _write_or_validate_run_contract(args.output_dir, run_contract)
@@ -994,10 +1016,7 @@ def main() -> int:
             writer.write(json.dumps(row, ensure_ascii=False) + "\n")
             writer.flush()
             dt = time.perf_counter() - t0
-            arm_str = " ".join(
-                f"{arm.name}:tau={row['arms'][arm.name]['tau_effective']:.2f}/p={int(row['arms'][arm.name]['parity'])}"
-                for arm in arms
-            )
+            arm_str = _format_arm_progress_line(arms, row)
             print(
                 f"[{idx}/{len(remaining)}] {rec['id']} vis={row['visual_tokens_total']} "
                 f"AR={row['target_generate_time_s']:.2f}s {arm_str} ({dt:.1f}s)",

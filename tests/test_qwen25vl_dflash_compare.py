@@ -1686,3 +1686,73 @@ def test_write_vdc50_report_includes_run_configuration_and_metric_table(tmp_path
     assert "num_frames: `8`" in report
     assert "draft-a" in report
     assert "acceptance.tau" in report
+
+
+def test_visual_ablation_layer_ids_uses_visual_layers_for_modality_specific():
+    import src.infer.qwen25vl_dflash_compare as runner
+
+    standard_draft = SimpleNamespace(
+        conditioning_type=None,
+        target_layer_ids=[1, 9, 17, 25, 33],
+    )
+    modality_specific_draft = SimpleNamespace(
+        conditioning_type="modality_specific",
+        target_layer_ids=[26, 28, 30, 32, 34],
+        visual_target_layer_ids=[13, 15, 17, 19, 21],
+    )
+
+    assert runner._visual_ablation_layer_ids(standard_draft) == [1, 9, 17, 25, 33]
+    assert runner._visual_ablation_layer_ids(modality_specific_draft) == [13, 15, 17, 19, 21]
+
+
+def test_distribution_capture_without_retention_sink_matches_single_token_verify(monkeypatch):
+    class ShapeSensitiveTarget(_Target):
+        def __call__(self, input_ids, **kwargs):
+            output = super().__call__(input_ids, **kwargs)
+            if "pixel_values_videos" not in kwargs and input_ids.shape[1] > 1:
+                output.logits = torch.roll(output.logits, shifts=1, dims=-1)
+            return output
+
+    class ReplayDraft(_Draft):
+        def __call__(self, target_hidden, noise_embedding, **kwargs):
+            past = kwargs.get("past_key_values")
+            if kwargs.get("use_cache") and past is not None:
+                past.crop(
+                    past.get_seq_length()
+                    + target_hidden.shape[1]
+                    + noise_embedding.shape[1]
+                )
+            return super().__call__(target_hidden, noise_embedding, **kwargs)
+
+        def _compute_draft_logits(self, target, draft_hidden, block_output_ids):
+            del block_output_ids
+            return target.lm_head(draft_hidden[:, -self.block_size + 1 :, :])
+
+    target = ShapeSensitiveTarget()
+    target.config = SimpleNamespace(video_token_id=2)
+    paired_count = 0
+
+    def collect_pair(full_logits, cut_logits, target_ids, _metadata):
+        nonlocal paired_count
+        paired_count += len(target_ids)
+        assert full_logits.shape == cut_logits.shape
+
+    target_ids = [4, 5, 6, 7, 8]
+    monkeypatch.setattr(dflash_compare, "_new_cache", lambda: _Cache())
+    result = InstrumentedDFlashDecoder(
+        target,
+        ReplayDraft(),
+        device=torch.device("cpu"),
+    ).decode(
+        input_ids=torch.tensor([[1, 2, 3]]),
+        position_ids=torch.arange(3).view(1, 3),
+        target_kwargs={"pixel_values_videos": torch.ones(1)},
+        max_new_tokens=5,
+        stop_token_ids=[],
+        distribution_cut_keep_mask=torch.tensor([True, False, True]),
+        distribution_target_ids=target_ids,
+        distribution_sink=collect_pair,
+    )
+
+    assert result.output_ids[0, 3:].tolist() == target_ids
+    assert paired_count > 0

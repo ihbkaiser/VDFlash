@@ -123,6 +123,7 @@ def _validate_draft_layer_contract(
     checkpoint_state: dict[str, Any] | None = None,
     expected_target_model_revision: str | None = None,
     expected_target_model_fingerprint: str | None = None,
+    expected_target_model_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Verify the loaded drafter implements the ordered config feature layout."""
 
@@ -193,11 +194,30 @@ def _validate_draft_layer_contract(
                 and saved_metadata.get("target_model_fingerprint")
                 != expected_target_model_fingerprint
             ):
-                raise ValueError(
-                    "checkpoint target_model_fingerprint does not match the loaded "
-                    f"target: checkpoint={saved_metadata.get('target_model_fingerprint')!r}, "
-                    f"target={expected_target_model_fingerprint!r}"
-                )
+                portable_match = False
+                if expected_target_model_path is not None:
+                    try:
+                        _ensure_specforge_importable()
+                        from specforge.training.provenance import (
+                            model_source_identities_compatible,
+                            model_source_identity,
+                        )
+
+                        saved_provenance = dict(
+                            checkpoint_state.get("specforge_model_provenance") or ()
+                        )
+                        portable_match = model_source_identities_compatible(
+                            saved_provenance.get("target_model"),
+                            model_source_identity(str(expected_target_model_path)),
+                        )
+                    except (TypeError, ValueError):
+                        portable_match = False
+                if not portable_match:
+                    raise ValueError(
+                        "checkpoint target_model_fingerprint does not match the loaded "
+                        f"target: checkpoint={saved_metadata.get('target_model_fingerprint')!r}, "
+                        f"target={expected_target_model_fingerprint!r}"
+                    )
             expected_metadata = {
                 "conditioning_type": conditioning_type,
                 "projector_type": projector_type,
@@ -783,6 +803,7 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
         expected_target_model_fingerprint=target_model_fingerprint(
             args.target_model_path
         ),
+        expected_target_model_path=args.target_model_path,
     )
     del checkpoint_state
     gc.collect()

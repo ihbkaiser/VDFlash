@@ -105,7 +105,10 @@ def _sha256(path: Path) -> str:
 def _completed(row: dict[str, Any]) -> bool:
     if row.get("status") not in {"ok", "mismatch"}:
         return False
-    if row.get("capture_and_timing_outputs_match") is not True:
+    if not (
+        row.get("capture_and_timing_outputs_match") is True
+        or row.get("timing_repeat_skipped") is True
+    ):
         return False
     capture = row.get("attention_capture") or {}
     if capture.get("record_count", 0) <= 0 or not capture.get("shards"):
@@ -159,6 +162,8 @@ def _campaign_expected_case_ids(
     *,
     num_chunks: int,
     sample_limit: int | None,
+    budgets=TARGETS,
+    conditions=CONDITIONS,
 ) -> list[str]:
     """Build the exact case matrix produced by the configured worker array."""
 
@@ -169,7 +174,7 @@ def _campaign_expected_case_ids(
     ]
     expected: list[str] = []
     for checkpoint_name in checkpoint_names:
-        for target in TARGETS:
+        for target in budgets:
             target_records = [
                 record
                 for record in eligible_records
@@ -185,7 +190,7 @@ def _campaign_expected_case_ids(
                 expected.extend(
                     f"{checkpoint_name}:{record['sample_id']}:{target}:{condition['visual_condition']}"
                     for record in chunk_records
-                    for condition in CONDITIONS
+                    for condition in conditions
                 )
     return list(dict.fromkeys(expected))
 
@@ -246,7 +251,8 @@ def _worker_metadata(
         "calibration": str(args.calibration),
         "cohort_selection": str(args.cohort_selection),
         "visual_token_target": args.visual_tokens,
-        "conditions": list(CONDITIONS),
+        "conditions": list(getattr(args, "conditions", CONDITIONS)),
+        "visual_selector": getattr(args, "visual_selector", "prefix"),
         "max_new_tokens": int(args.requested_max_new_tokens),
         "dtype": str(_resolve_dtype(args.dtype, device)),
         "target_attention": args.target_attention,
@@ -278,17 +284,29 @@ def _run_task(args: argparse.Namespace) -> dict[str, Any]:
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is unavailable; run this task on an A100 or Hopper node")
 
+    args.conditions = [
+        condition for condition in CONDITIONS
+        if args.conditions is None or condition["visual_condition"] in args.conditions
+    ]
+    budgets = (args.budget,) if args.budget is not None else TARGETS
     num_chunks = int(getattr(args, "num_chunks", 1))
     if num_chunks <= 0:
         raise ValueError("num_chunks must be positive")
     requested_checkpoint = getattr(args, "checkpoint_name", None)
+    explicit_checkpoint_path = getattr(args, "checkpoint_path", None)
+    explicit_draft_config = getattr(args, "draft_config", None)
+    if bool(explicit_checkpoint_path) != bool(explicit_draft_config):
+        raise ValueError(
+            "--checkpoint-path and --draft-config must be provided together"
+        )
     if requested_checkpoint:
-        if requested_checkpoint not in CONFIGS:
+        if explicit_checkpoint_path is None and requested_checkpoint not in CONFIGS:
             raise ValueError(
-                f"unknown checkpoint {requested_checkpoint!r}; choose from {sorted(CONFIGS)}"
+                f"unknown checkpoint {requested_checkpoint!r}; choose from {sorted(CONFIGS)} "
+                "or pass --checkpoint-path and --draft-config explicitly"
             )
         campaign_checkpoint_names = [requested_checkpoint]
-        expected_worker_count = len(TARGETS) * num_chunks
+        expected_worker_count = len(budgets) * num_chunks
         if args.worker_index < 0 or args.worker_index >= expected_worker_count:
             raise ValueError(
                 f"worker index must be in [0, {expected_worker_count - 1}] for "
@@ -296,22 +314,26 @@ def _run_task(args: argparse.Namespace) -> dict[str, Any]:
             )
         budget_index = args.worker_index // num_chunks
         args.chunk_index = args.worker_index % num_chunks
-        args.visual_tokens = TARGETS[budget_index]
+        args.visual_tokens = budgets[budget_index]
         args.target_visual_tokens = args.visual_tokens
         if num_chunks > 1:
             task_id = f"{args.checkpoint_name}_v{args.visual_tokens}_chunk{args.chunk_index}"
         else:
             task_id = f"{args.checkpoint_name}_v{args.visual_tokens}"
     else:
+        if explicit_checkpoint_path is not None:
+            raise ValueError(
+                "--checkpoint-name is required when using --checkpoint-path and --draft-config"
+            )
         campaign_checkpoint_names = list(CHECKPOINTS)
-        expected_worker_count = len(CHECKPOINTS) * len(TARGETS) * num_chunks
+        expected_worker_count = len(CHECKPOINTS) * len(budgets) * num_chunks
         if args.worker_index < 0 or args.worker_index >= expected_worker_count:
             raise ValueError(f"worker index must be in [0, {expected_worker_count - 1}]")
-        checkpoint_index = args.worker_index // (len(TARGETS) * num_chunks)
-        budget_index = (args.worker_index // num_chunks) % len(TARGETS)
+        checkpoint_index = args.worker_index // (len(budgets) * num_chunks)
+        budget_index = (args.worker_index // num_chunks) % len(budgets)
         args.chunk_index = args.worker_index % num_chunks
         args.checkpoint_name = CHECKPOINTS[checkpoint_index]
-        args.visual_tokens = TARGETS[budget_index]
+        args.visual_tokens = budgets[budget_index]
         args.target_visual_tokens = args.visual_tokens
         task_id = (
             f"{args.checkpoint_name}_v{args.visual_tokens}_chunk{args.chunk_index}"
@@ -325,12 +347,21 @@ def _run_task(args: argparse.Namespace) -> dict[str, Any]:
     args.video_root = resolve_workspace_path(args.video_root)
     args.calibration = resolve_workspace_path(args.calibration)
     args.cohort_selection = resolve_workspace_path(args.cohort_selection)
-    args.checkpoint_root = resolve_workspace_path(args.checkpoint_root)
-    args.config_root = resolve_workspace_path(args.config_root)
     args.output_dir = resolve_workspace_path(args.output_dir)
     configure_video_reader(args.video_reader)
-    checkpoint = _checkpoint_path(args.checkpoint_root, args.checkpoint_name)
-    config = args.config_root / f"{CONFIGS[args.checkpoint_name]}.json"
+    if explicit_checkpoint_path is not None:
+        checkpoint = resolve_workspace_path(explicit_checkpoint_path)
+        config = resolve_workspace_path(explicit_draft_config)
+    else:
+        if args.checkpoint_root is None or args.config_root is None:
+            raise ValueError(
+                "--checkpoint-root and --config-root are required unless "
+                "--checkpoint-path and --draft-config are provided"
+            )
+        args.checkpoint_root = resolve_workspace_path(args.checkpoint_root)
+        args.config_root = resolve_workspace_path(args.config_root)
+        checkpoint = _checkpoint_path(args.checkpoint_root, args.checkpoint_name)
+        config = args.config_root / f"{CONFIGS[args.checkpoint_name]}.json"
     if not checkpoint.exists() or not config.is_file():
         raise FileNotFoundError(f"checkpoint/config pair is unavailable: {checkpoint} / {config}")
 
@@ -350,6 +381,8 @@ def _run_task(args: argparse.Namespace) -> dict[str, Any]:
         campaign_checkpoint_names,
         num_chunks=num_chunks,
         sample_limit=args.limit,
+        budgets=budgets,
+        conditions=args.conditions,
     )
     run_config = {
         "schema_version": 1,
@@ -360,15 +393,18 @@ def _run_task(args: argparse.Namespace) -> dict[str, Any]:
         "cohort_selection": str(args.cohort_selection),
         "target_model": args.target_model,
         "checkpoint_names": campaign_checkpoint_names,
-        "target_visual_tokens": list(TARGETS),
-        "conditions": [condition["visual_condition"] for condition in CONDITIONS],
+        "target_visual_tokens": list(budgets),
+        "conditions": [condition["visual_condition"] for condition in args.conditions],
         "num_chunks": num_chunks,
         "sample_limit_per_chunk": args.limit,
         "expected_case_ids": expected_case_ids,
         "expected_row_count": len(expected_case_ids),
         "requested_max_new_tokens": int(args.requested_max_new_tokens),
         "attention_storage_mode": args.attention_storage_mode,
+        **({"visual_selector": args.visual_selector} if args.visual_selector != "prefix" else {}),
     }
+    if bool(getattr(args, "skip_timing_repeat", False)):
+        run_config["timing_repeat_skipped"] = True
     _write_run_config(args.output_dir / "run_config.json", run_config)
 
     records = [record for record in all_records if str(record["sample_id"]) in cohort_ids]
@@ -449,7 +485,7 @@ def _run_task(args: argparse.Namespace) -> dict[str, Any]:
     for sample_index, sample_record in enumerate(records, start=1):
         expected_case_ids = [
             f"{args.checkpoint_name}:{sample_record['sample_id']}:{args.visual_tokens}:{condition['visual_condition']}"
-            for condition in CONDITIONS
+            for condition in args.conditions
         ]
         if all(expected in previous and _completed(previous[expected]) for expected in expected_case_ids):
             skipped_rows += len(expected_case_ids)
@@ -501,7 +537,7 @@ def _run_task(args: argparse.Namespace) -> dict[str, Any]:
                     args=args,
                     sample_record=sample_record,
                     prompt_variant="natural",
-                    condition=CONDITIONS[0],
+                    condition=args.conditions[0],
                     target=target,
                     draft=draft,
                     processor=processor,
@@ -515,7 +551,7 @@ def _run_task(args: argparse.Namespace) -> dict[str, Any]:
                 warmup_cache.clear()
                 torch.cuda.empty_cache()
 
-        for condition in CONDITIONS:
+        for condition in args.conditions:
             row_id = (
                 f"{args.checkpoint_name}:{sample_record['sample_id']}:"
                 f"{args.visual_tokens}:{condition['visual_condition']}"
@@ -565,24 +601,29 @@ def _run_task(args: argparse.Namespace) -> dict[str, Any]:
                 args.capture_all_attention = False
                 args.attention_record_sink = None
                 args.attention_metadata = None
-                timed = _run_one(
-                    args=args,
-                    sample_record=sample_record,
-                    prompt_variant="natural",
-                    condition=condition,
-                    target=target,
-                    draft=draft,
-                    processor=processor,
-                    device=device,
-                    draft_device=device,
-                    target_cache=target_cache,
-                    prepared_context=prepared_context,
-                )
-                matched = (
-                    captured["target_output_hash"] == timed["target_output_hash"]
-                    and captured["speculative_output_hash"] == timed["speculative_output_hash"]
-                    and captured["acceptance_rounds"] == timed["acceptance_rounds"]
-                )
+                skip_timing_repeat = bool(getattr(args, "skip_timing_repeat", False))
+                if skip_timing_repeat:
+                    timed = captured
+                    matched = None
+                else:
+                    timed = _run_one(
+                        args=args,
+                        sample_record=sample_record,
+                        prompt_variant="natural",
+                        condition=condition,
+                        target=target,
+                        draft=draft,
+                        processor=processor,
+                        device=device,
+                        draft_device=device,
+                        target_cache=target_cache,
+                        prepared_context=prepared_context,
+                    )
+                    matched = (
+                        captured["target_output_hash"] == timed["target_output_hash"]
+                        and captured["speculative_output_hash"] == timed["speculative_output_hash"]
+                        and captured["acceptance_rounds"] == timed["acceptance_rounds"]
+                    )
                 row = dict(captured)
                 row["attention_storage_mode"] = args.attention_storage_mode
                 prompt_input_ids = row.pop("prompt_input_ids", None)
@@ -593,18 +634,26 @@ def _run_task(args: argparse.Namespace) -> dict[str, Any]:
                     json.dumps(prompt_input_ids, separators=(",", ":")).encode()
                 ).hexdigest()
                 row["timing"] = timed.get("timing", {})
-                row["timing_measurement_backend"] = "dflash_eager_attention"
+                row["timing_measurement_backend"] = (
+                    "dflash_eager_attention_capture_only"
+                    if skip_timing_repeat
+                    else "dflash_eager_attention"
+                )
                 row["capture_pass_timing"] = captured.get("timing", {})
-                row["capture_and_timing_outputs_match"] = bool(matched)
+                row["timing_repeat_skipped"] = skip_timing_repeat
+                row["capture_and_timing_outputs_match"] = (
+                    None if skip_timing_repeat else bool(matched)
+                )
                 row["run_id"] = args.run_id
                 row["checkpoint_name"] = args.checkpoint_name
                 row["attention_capture"] = attention_capture
                 row["row_id"] = row_id
+                pairing_ok = True if skip_timing_repeat else bool(matched)
                 row["status"] = (
-                    "ok" if matched and row.get("lossless") and attention_capture["record_count"] > 0
+                    "ok" if pairing_ok and row.get("lossless") and attention_capture["record_count"] > 0
                     else "mismatch"
                 )
-                if not matched:
+                if not pairing_ok:
                     row["pairing_error"] = "capture and timing repeat produced different outputs or acceptance rounds"
                 elif not row.get("lossless"):
                     row["pairing_error"] = "speculative output did not match greedy target output"
@@ -680,10 +729,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--video-root", type=Path, required=True)
     parser.add_argument("--calibration", type=Path, required=True)
     parser.add_argument("--cohort-selection", type=Path, required=True)
-    parser.add_argument("--checkpoint-root", type=Path, required=True)
+    parser.add_argument("--checkpoint-root", type=Path, default=None)
     parser.add_argument("--checkpoint-name", default=None)
+    parser.add_argument("--checkpoint-path", type=Path, default=None)
+    parser.add_argument("--budget", type=int, choices=TARGETS)
+    parser.add_argument("--conditions", nargs="+",
+                        choices=[c["visual_condition"] for c in CONDITIONS])
+    parser.add_argument("--visual-selector", choices=("prefix", "temporal_spatial"), default="prefix")
     parser.add_argument("--num-chunks", type=int, default=1)
-    parser.add_argument("--config-root", type=Path, required=True)
+    parser.add_argument("--config-root", type=Path, default=None)
+    parser.add_argument("--draft-config", type=Path, default=None)
     parser.add_argument("--target-model", required=True)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--dtype", choices=("auto", "bf16", "fp16", "no"), default="auto")
@@ -696,6 +751,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("raw", "summary_exact"),
         default="raw",
         help="Store raw tensors or exact per-forward attention aggregates.",
+    )
+    parser.add_argument(
+        "--skip-timing-repeat",
+        action="store_true",
+        help="Skip the second uncaptured timing repeat pass when clean cached timing is measured separately.",
     )
     parser.add_argument("--zstd-level", type=int, default=1)
     parser.add_argument("--compression-threads", type=int, default=2)

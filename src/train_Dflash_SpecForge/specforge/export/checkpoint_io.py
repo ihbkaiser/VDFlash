@@ -219,7 +219,10 @@ def materialize_draft(
                     f"target={target_model_revision!r}"
                 )
         if target_model_path is not None:
-            from specforge.training.provenance import model_source_identity
+            from specforge.training.provenance import (
+                model_source_identities_compatible,
+                model_source_identity,
+            )
 
             try:
                 saved_provenance = dict(
@@ -230,7 +233,9 @@ def materialize_draft(
                     "Sparrow checkpoint does not record target model provenance"
                 ) from exc
             expected_identity = model_source_identity(target_model_path)
-            if saved_provenance.get("target_model") != expected_identity:
+            if not model_source_identities_compatible(
+                saved_provenance.get("target_model"), expected_identity
+            ):
                 raise ValueError(
                     "Sparrow checkpoint target model identity mismatch: "
                     f"checkpoint={saved_provenance.get('target_model')!r}, "
