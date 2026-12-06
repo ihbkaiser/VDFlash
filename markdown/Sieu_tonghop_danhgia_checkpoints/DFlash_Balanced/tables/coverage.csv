@@ -1,0 +1,11 @@
+checkpoint,component,status,n
+Balanced,attention,missing_capture,1200
+Balanced,deployment,four_metrics,100
+Balanced,deployment,missing_clean_timing,200
+Balanced,heldout,four_metrics,1400
+Balanced,heldout,missing_clean_timing,700
+Balanced,replay_pair,missing_replay,100
+Balanced,replay_pair,native_fixed_trajectory,100
+Balanced,sweep,four_metrics,400
+Balanced,sweep,missing_clean_timing,800
+Balanced,zero,missing_clean_timing,200

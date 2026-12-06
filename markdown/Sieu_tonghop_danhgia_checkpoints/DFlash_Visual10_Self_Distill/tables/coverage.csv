@@ -1,0 +1,10 @@
+checkpoint,component,status,n
+Self-Distill,attention,missing_capture,1200
+Self-Distill,deployment,four_metrics,100
+Self-Distill,deployment,missing_clean_timing,200
+Self-Distill,heldout,four_metrics,700
+Self-Distill,heldout,missing_clean_timing,1400
+Self-Distill,replay_pair,missing_replay,200
+Self-Distill,sweep,four_metrics,200
+Self-Distill,sweep,missing_clean_timing,1000
+Self-Distill,zero,missing_clean_timing,200

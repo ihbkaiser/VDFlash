@@ -1,0 +1,8 @@
+checkpoint,component,status,n
+E2,attention,legacy_prefix,600
+E2,attention,native_mechanism,600
+E2,deployment,four_metrics,300
+E2,heldout,four_metrics,2100
+E2,replay_pair,native_fixed_trajectory,200
+E2,sweep,four_metrics,1200
+E2,zero,missing_clean_timing,200

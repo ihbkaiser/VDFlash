@@ -1,0 +1,1 @@
+checkpoint,group,dataset,budget,arm,source,evidence,gpu,backend,n,n_videos,parity,tau_proposal_n,tau_proposal,tau_proposal_lo,tau_proposal_hi,tau_effective_n,tau_effective,tau_effective_lo,tau_effective_hi,esr_n,esr,esr_lo,esr_hi,dsr_n,dsr,dsr_lo,dsr_hi

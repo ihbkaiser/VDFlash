@@ -1,0 +1,14 @@
+{
+  "checkpoint": "DSpark Balanced",
+  "version": "Phase 2, step 6372",
+  "status": "INCOMPLETE",
+  "architecture": "DSpark depth 3 · layers [1, 9, 17, 25, 33]",
+  "source_report": "markdown/Baocao_DSpark_20261103/bao_cao_dspark_visualcut.md",
+  "checkpoint_sha256": "525103682aa5eddf27fbcade637df6181b3351d6d0894d5fdd575ccfb5beb5f7",
+  "checkpoint_sha256_scope": "weight-only state",
+  "source_runs": [],
+  "pending_manifest": "results/checkpoint_diagnostics_report_pack_20261205/DSpark_Balanced_pending.jsonl",
+  "timing_by_sample": null,
+  "s3_activated": null,
+  "report_gpu_runs": 0
+}

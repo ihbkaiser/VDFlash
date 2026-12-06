@@ -1,0 +1,8 @@
+checkpoint,component,status,n
+Smatched,attention,legacy_prefix,600
+Smatched,attention,native_mechanism,600
+Smatched,deployment,four_metrics,300
+Smatched,heldout,four_metrics,2100
+Smatched,replay_pair,native_fixed_trajectory,200
+Smatched,sweep,four_metrics,1200
+Smatched,zero,missing_clean_timing,200

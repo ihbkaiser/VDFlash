@@ -1,0 +1,1 @@
+checkpoint,budget,arm,sample_id,source,source_line,decision,capture_draft_backend,capture_target_backend,capture_gpu,same_kept_token_count,same_ar_as_clean,same_spec_output_as_clean,tau_proposal,tau_effective,timing_kind

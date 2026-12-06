@@ -1,0 +1,6 @@
+id,name,verdict
+C1_zero_visual_robustness,Modality Decoupling (Cut ≈ Full),PASS
+C2_visual_usage,Visual Usage (Not Blindly Ignoring),PASS
+C3_prefix_robustness,Long-Context Prefix Robustness,PARTIAL
+C4_real_speedup_fa,Real Speedup with vdflash_fa,PASS
+C5_heldout_generalization,Held-Out Generalization & Quality,PASS

@@ -1,0 +1,13 @@
+checkpoint,budget,n,arm,gpu,source,evidence,tau_proposal,tau_effective,tau_effective_lo,tau_effective_hi,dsr,dsr_lo,dsr_hi,esr,esr_lo,esr_hi
+DSpark,400,15,Full,A100,markdown/Baocao_DSpark_20261103/bao_cao_dspark_visualcut.md,archived_aggregates,,2.073,1.958,2.194,1.482,1.362,1.603,1.47,1.35,1.586
+DSpark,400,15,Cut,A100,markdown/Baocao_DSpark_20261103/bao_cao_dspark_visualcut.md,archived_aggregates,,1.99,1.885,2.098,1.426,1.313,1.549,1.416,1.301,1.528
+DSpark,400,15,Ret25,A100,markdown/Baocao_DSpark_20261103/bao_cao_dspark_visualcut.md,archived_aggregates,,2.049,1.932,2.164,1.47,1.347,1.587,1.459,1.343,1.576
+DSpark,3000,15,Full,A100,markdown/Baocao_DSpark_20261103/bao_cao_dspark_visualcut.md,archived_aggregates,,2.072,1.975,2.199,1.462,1.287,1.664,1.409,1.259,1.569
+DSpark,3000,15,Cut,A100,markdown/Baocao_DSpark_20261103/bao_cao_dspark_visualcut.md,archived_aggregates,,2.007,1.936,2.082,1.431,1.27,1.61,1.387,1.249,1.55
+DSpark,3000,15,Ret25,A100,markdown/Baocao_DSpark_20261103/bao_cao_dspark_visualcut.md,archived_aggregates,,2.066,1.974,2.187,1.478,1.291,1.677,1.424,1.273,1.604
+DSpark,13000,15,Full,A100,markdown/Baocao_DSpark_20261103/bao_cao_dspark_visualcut.md,archived_aggregates,,1.947,1.838,2.052,1.228,1.16,1.311,1.165,1.111,1.216
+DSpark,13000,15,Cut,A100,markdown/Baocao_DSpark_20261103/bao_cao_dspark_visualcut.md,archived_aggregates,,1.837,1.745,1.931,1.227,1.151,1.309,1.169,1.113,1.23
+DSpark,13000,15,Ret25,A100,markdown/Baocao_DSpark_20261103/bao_cao_dspark_visualcut.md,archived_aggregates,,1.923,1.819,2.032,1.281,1.202,1.362,1.202,1.145,1.259
+DSpark,25000,15,Full,A100,markdown/Baocao_DSpark_20261103/bao_cao_dspark_visualcut.md,archived_aggregates,,1.883,1.8,1.965,0.787,0.733,0.843,0.857,0.819,0.895
+DSpark,25000,15,Cut,A100,markdown/Baocao_DSpark_20261103/bao_cao_dspark_visualcut.md,archived_aggregates,,1.829,1.74,1.922,0.821,0.767,0.882,0.883,0.845,0.925
+DSpark,25000,15,Ret25,A100,markdown/Baocao_DSpark_20261103/bao_cao_dspark_visualcut.md,archived_aggregates,,1.902,1.804,1.991,0.853,0.789,0.914,0.902,0.859,0.945
