@@ -88,7 +88,7 @@ Pilot trên backend DSpark đã xác minh với **400 và 25K** trước. Kiểm
 
 **Trong khi chạy.** Đo dung lượng thực sau pilot theo checkpoint, budget và loại artifact. Dùng `summary_exact` cho attention khi pilot xác nhận đủ layer, vùng key, số key/query và chỉ số vòng để dựng F3/S2. Ưu tiên xử lý từng checkpoint hoặc budget. Nếu analyzer cần xuất `attention_forward_summaries.jsonl`, dựng bảng cấp video/layer/đoạn sinh và hình trước khi nén file xuất đó. `summary_exact` giảm kích thước shard nhưng analyzer hiện tại vẫn tạo JSONL chi tiết theo forward. [Runner attention](../../src/analyze/Validate_Sparrow_hypothesises/run_dflash_visualcut_attention.py#L735) · [Analyzer attention](../../src/analyze/Validate_Sparrow_hypothesises/analyze_dflash_visualcut_attention.py#L330)
 
-**Lưu báo cáo gọn, dọn raw ngay sau khi job được nghiệm thu.** Thực hiện theo job. Chỉ compact sau khi audit có đủ ca, file nguồn đã đóng và lấy được khóa job. Không xóa dữ liệu của job đang chạy hoặc chưa có audit receipt.
+**Lưu báo cáo gọn sau khi nghiệm thu đầu ra phân tích.** Thực hiện theo job. Chỉ compact sau khi audit đủ ca, file nguồn đã đóng, lấy được khóa job, và bảng nguồn giữ lại đã dựng lại được CI, tính điểm, timing links và các panel cần xuất. Audit coverage xác nhận đã chạy đủ ca. Nghiệm thu báo cáo cần kiểm thêm các trường dùng khi phân tích.
 
 1. **Giữ báo cáo đủ dùng.** Lưu `summary.json`, `run_config.json`, `audit_receipt.json`, log phase và các bảng tổng hợp cần cho τ, speedup, quality, attention theo layer/iteration/vị trí, replay theo slot. Attention tạo `attention_round_position_summary.csv` trước khi bỏ trace forward chi tiết.
 2. **Bỏ kết quả thô đã nghiệm thu.** Xóa `samples.jsonl` của timing/held-out, thư mục `tasks/` và JSONL forward lớn của attention, cùng thư mục `pairs/` của replay sau khi các bảng summary đã được tạo. Receipt cập nhật danh sách nguồn còn giữ; `cleanup_manifest.json` ghi số file và byte đã bỏ.
@@ -96,13 +96,15 @@ Pilot trên backend DSpark đã xác minh với **400 và 25K** trước. Kiểm
 
 | Loại dữ liệu | Quy tắc sau mỗi đợt |
 |---|---|
-| Timing và held-out | Chỉ giữ `summary.json`, cấu hình, receipt và log; bỏ `samples.jsonl` sau audit. |
-| Attention | Giữ audit, CSV summary/contrast và `attention_round_position_summary.csv`; bỏ `.pt.zst`, `cases.jsonl` và `attention_forward_summaries.jsonl[.gz]` sau khi compact thành công. |
-| Replay | Giữ summary, sample means và bảng risk theo slot; bỏ cặp replay `.jsonl.gz` sau khi audit hoàn tất. |
+| Timing và held-out | Giữ `summary.json`, cấu hình, receipt, log và bảng gọn theo video × arm. Bảng cần giữ bốn metric, cặp thời gian AR/spec và breakdown, parity, điểm đã tính, hash input/output và trace vòng/slot ở các ô sweep. Xóa text/output dài sau khi kiểm scorer và dựng lại CI, S1/S2. |
+| Attention | Giữ audit, CSV summary/contrast, bảng gọn video × layer × progress, số query/key hợp lệ và hash cần ghép timing. Dựng lại F3/S2 và CI theo video trước khi xóa shard và JSONL forward. |
+| Replay | Giữ summary, sample means, risk set theo video × slot và hash input/AR/anchor theo cặp. Kiểm F5 và timing links trước khi xóa cặp replay thô. |
 | File tạm và bản retry | Kiểm đường dẫn, khóa ca và tiến trình đang dùng trước khi dọn. Chỉ bỏ file tạm, bản trùng đã xác minh hoặc artifact lỗi đã có ca thay thế hợp lệ. Giữ log lỗi cùng manifest. |
 | Bản checkpoint tải hoặc giải nén tạm | Chỉ dọn sau khi toàn bộ nhóm dùng checkpoint đã kết thúc và nguồn khôi phục cùng checksum đã được xác minh. |
 
 **Sau khi dọn.** Xác nhận summary, receipt và compact attention table còn đọc được. Lưu manifest compact cùng report tổng hợp; không giữ bản raw local theo mặc định. [Compactor](../../scripts/compact_checkpoint_followup.py) · [Quy trình lưu artifact và dọn checkpoint](../../WORKFLOW_NOTES.md#4-quản-lý-dung-lượng-và-xóa-checkpoint)
+
+**Bài học từ chiến dịch 05–07/12.** Profile `summary_only` đã giữ đủ bằng chứng nghiệm thu 58 job và thống kê điểm trung bình. Profile này thiếu dữ liệu từng mẫu để dựng lại một số CI, điểm held-out, trace vòng/slot và hash của ca mới. Dùng profile này cho báo cáo đã kiểm đủ bảng nguồn theo hàng trên. [Coverage đã audit](../../results/checkpoint_followup_campaign_20261205/coverage_report.md)
 
 #### Hai file Sparrow đã dọn
 
@@ -119,6 +121,20 @@ Hai bản nén giải nén ra đúng SHA-256 và số byte gốc. Tổng thu h�
 - Điền từng phần vào năm báo cáo sau khi audit. Lưu `coverage_audit.json`, `timing_links.jsonl`, bảng nguồn và file hình F1–F6, S1–S2. Raw, log và kết quả chi tiết lưu dưới `results/` và liên kết từ từng báo cáo. Báo riêng ô thiếu, ô N/A theo semantics và các ca lưu trữ.
 - Phạm vi cơ sở giữ held-out DFlash trên SDPA và cơ chế trên backend/trajectory đã audit. S3 text-state, timing VidHalluc đối đầu, held-out FA và các pass bắt buộc cùng trajectory có manifest riêng khi được kích hoạt.
 - Báo cáo chỉ chuyển sang `COMPLETE` khi ô bắt buộc trong phạm vi đã khóa có evidence hợp lệ và số liệu khớp bảng/hình. [Điều kiện hoàn tất của template](../TEMPLATE_CHAN_DOAN_CHECKPOINT.md#8-điều-kiện-hoàn-tất)
+
+### Đối chiếu sau khi dựng báo cáo ngày 07/12
+
+Đã nghiệm thu đủ 58 job chạy bù và đủ 26.000 ca/cặp khi cộng nguồn tái dùng. Báo cáo từng checkpoint có bảng độ phủ, timing links và bảng liệt kê bằng chứng còn thiếu. [Chỉ mục năm báo cáo](README.md)
+
+| Bằng chứng cần khôi phục để đạt §8 | Phạm vi ảnh hưởng | Dữ liệu cần giữ nếu phải bổ sung lại |
+|---|---:|---|
+| CI timing toàn cohort | 28 job timing trong đợt bổ sung · 8.900 ca | Metric AR/spec gọn theo video và arm. Giữ CI trên tập parity riêng với CI toàn cohort. |
+| Điểm held-out và quality delta | 6 job held-out · 4.200 ca, nằm trong 28 job timing | Parser/scorer, điểm AR và spec ghép theo video. Parity vẫn đọc được từ nguồn đã dọn. |
+| S1/S2 sinh tự do ở ô sweep còn thiếu | 10 job sweep · 3.000 ca, nằm trong 28 job timing | Trace vòng hợp lệ, số proposal, prefix, token commit, censor/EOS và độ dài output. |
+| CI theo video × layer × progress cho attention chạy bù | 20 job capture · 4.800 ca | Bảng gọn theo video, layer, tiến trình và denominator. Tái dùng bảng pooled hiện có cho điểm trung bình. |
+| Liên kết capture/replay với timing ở mức ca | 8.000 khóa liên kết, có thể gộp bước thu với các job trên | Hash input, visual mask và target AR/output dùng đúng cohort và protocol. Ca có AR hash khác cần phép đo sạch ghép cùng quỹ đạo. |
+
+Chỉ chạy bù nơi thiếu trường bắt buộc sau khi rà các bản sao và log còn lưu. Có thể thu timing, quality và trace trong cùng một pass nếu không làm thay đổi phép đo timing. Các thống kê tổng hợp và hình hiện có vẫn tái tạo được từ nguồn đã audit.
 
 ## 5. Đường chạy bổ sung đã triển khai
 

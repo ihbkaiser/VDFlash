@@ -84,3 +84,7 @@ markdown/**
 
 NCI/
 .agy-cli/
+
+# Exported checkpoints and runtime logs
+checkpoints/
+logs/
