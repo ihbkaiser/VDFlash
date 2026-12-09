@@ -155,6 +155,13 @@ def _sha256_file(path: Path) -> str:
 
 
 def _resolve_checkpoint_state(path: Path) -> Path:
+    from src.analyze.Validate_Sparrow_hypothesises.msd_sparrow_diagnostic_adapters import (
+        resolve_msd_sparrow_checkpoint_path,
+    )
+
+    resolved = resolve_msd_sparrow_checkpoint_path(path)
+    if resolved.suffix == ".bin" and resolved.is_file():
+        return resolved
     from specforge.export.checkpoint_io import resolve_training_state_path
 
     return Path(resolve_training_state_path(str(path)))
@@ -167,6 +174,15 @@ def _materialize_variant_draft(
     target_model_revision: str | None,
 ):
     """Load one draft only after checking it against the evaluated target."""
+
+    from src.analyze.Validate_Sparrow_hypothesises.msd_sparrow_diagnostic_adapters import (
+        is_msd_export_config,
+        is_sparrow_export_config,
+        load_diagnostic_draft_adapter,
+    )
+
+    if is_msd_export_config(variant.draft_config) or is_sparrow_export_config(variant.draft_config):
+        return load_diagnostic_draft_adapter(variant.checkpoint, variant.draft_config)
 
     from specforge.export.checkpoint_io import materialize_draft, resolve_training_state
 
@@ -563,6 +579,45 @@ def _first_divergence(target_ids: list[int], spec_ids: list[int]) -> int | None:
     return None
 
 
+def _link_evidence(input_ids, target_kwargs, position_ids, arms, arm_results, visual_ids):
+    """Record prompt and deterministic selector hashes after all timing ends."""
+    from specforge.algorithms.common.dflash_self_distill import build_visual_context_keep_mask
+    from src.analyze.Validate_Sparrow_hypothesises.dflash_runtime import input_fingerprint
+
+    def hash_ids(values):
+        return hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
+
+    ids = input_ids[0].detach().cpu().tolist()
+    visual_mask = torch.zeros_like(input_ids, dtype=torch.bool)
+    for token_id in visual_ids:
+        visual_mask |= input_ids.eq(token_id)
+    masks = {}
+    for arm in arms:
+        key = (arm.visual_retention, arm.visual_selector, arm.zero_visual)
+        if key not in masks:
+            if arm.zero_visual or arm.visual_retention is None:
+                selected = visual_mask
+            elif arm.visual_retention == 0:
+                selected = torch.zeros_like(visual_mask)
+            else:
+                keep = build_visual_context_keep_mask(
+                    input_ids, position_ids[..., :input_ids.shape[-1]],
+                    visual_token_ids=sorted(visual_ids), retention=arm.visual_retention,
+                    selector=arm.visual_selector,
+                )
+                selected = visual_mask & keep
+            positions = selected[0].nonzero(as_tuple=False).flatten().tolist()
+            masks[key] = len(positions), hash_ids(positions)
+        count, mask_hash = masks[key]
+        if count != arm_results[arm.name]["visual_tokens_retained"]:
+            raise ValueError(f"Recovered visual mask disagrees with timing arm {arm.name}")
+        arm_results[arm.name]["retained_visual_positions_sha256"] = mask_hash
+    return {
+        "prompt_input_ids_sha256": hash_ids(ids),
+        "target_input_fingerprint": input_fingerprint({**target_kwargs, "input_ids": input_ids}),
+    }
+
+
 def _evaluate_sample_all_arms(
     *,
     adapter: Qwen25VLTargetAdapter,
@@ -719,8 +774,22 @@ def _evaluate_sample_all_arms(
             "target_verifier_time_s": float(metrics.get("target_verifier_time_s", 0.0)),
             "target_kv_bytes_peak": int(metrics.get("target_kv_bytes_peak", 0)),
             "draft_kv_bytes_peak": int(metrics.get("draft_kv_bytes_peak", 0)),
+            **(
+                {"retained_visual_positions_sha256": metrics["retained_visual_positions_sha256"]}
+                if "retained_visual_positions_sha256" in metrics
+                else {}
+            ),
+            **(
+                {"round_start_positions": metrics["round_start_positions"]}
+                if "round_start_positions" in metrics
+                else {}
+            ),
         }
 
+    evidence = (
+        _link_evidence(input_ids, target_kwargs, position_ids, arms, arm_results, visual_ids)
+        if os.environ.get("VDFLASH_KEEP_REPLAY_LINKS") == "1" else {}
+    )
     return {
         "id": record["id"],
         "sample_id": record["sample_id"],
@@ -736,6 +805,7 @@ def _evaluate_sample_all_arms(
         "target_decode_time_s": float(target_timing["decode_s"]),
         "meta": record.get("meta", {}),
         "arms": arm_results,
+        **evidence,
     }
 
 
