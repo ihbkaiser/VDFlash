@@ -44,9 +44,11 @@ Tổng hợp toàn bộ dữ liệu thực nghiệm chẩn đoán trên nền ta
   - `DFlash Sparrow-Smatched` phản ứng trung gian (`25K Full` tụt về `1.752`, `Cut` cứu lên `2.245`, `Δτ = +0.493`), tương đồng về bản chất với `Sparrow-Paper` ở mức độ nhẹ hơn.
   - `DSpark Balanced` là checkpoint duy nhất mà `Cut` làm giảm `τ_eff` ở mọi budget (`Δτ = -0.078` đến `-0.122`), cho thấy draft phụ thuộc trực tiếp vào visual context hơn dù mức `τ_eff` nền thấp (`1.82–2.10`).
 
-## 3. Nhóm 1A-FA · Hiệu năng Triển khai (`vdflash_fa`, `13K` & `25K`) & Áp lực Draft KV Cache
+## 3. Nhóm 1A & 1A-FA · Speedup Thực Đo (`ESR ×`, `DSR ×`) & Áp lực Draft KV Cache
 
-![F3 · Deployment Speedup và Draft KV Cache](figures/F3_7ckpt_deployment_speed_kv.png)
+![F3 · Speedup ESR 7 checkpoints qua các budget SDPA và vdflash_fa](figures/F3_7ckpt_speedup_all_budgets.png)
+
+![F4 · Decode Speedup DSR và Draft KV Cache 25K](figures/F4_7ckpt_dsr_and_kv.png)
 
 | Checkpoint (GPU) | 13K Full (τ / ESR) | 13K Ret10 (τ / ESR) | 13K Cut (τ / ESR) | 25K Full (τ / ESR) | 25K Ret10 (τ / ESR) | 25K Cut (τ / ESR) | KV 25K Full → Ret10 → Cut (MiB) |
 |---|---|---|---|---|---|---|---|
@@ -66,9 +68,9 @@ Tổng hợp toàn bộ dữ liệu thực nghiệm chẩn đoán trên nền ta
 
 ## 4. Nhóm 1B & 2 · Cơ chế Attention Sink & Fixed-Trajectory Replay
 
-![F4 · Replay Fixed-Trajectory Full vs Cut](figures/F4_7ckpt_replay_mechanics.png)
+![F5 · Replay Fixed-Trajectory Full vs Cut](figures/F5_7ckpt_replay_mechanics.png)
 
-![F5 · Attention Sink vào Visual Context](figures/F5_7ckpt_attention_sinks.png)
+![F6 · Attention Sink vào Visual Context](figures/F6_7ckpt_attention_sinks.png)
 
 | Checkpoint | Visual Mass Full (`400 → 25K`) | 400 Replay (JSD / Full → Cut Hit@1 / Δ) | 13K Replay (JSD / Full → Cut Hit@1 / Δ) | 25K Replay (JSD / Full → Cut Hit@1 / Δ) |
 |---|---|---|---|---|
@@ -87,7 +89,7 @@ Tổng hợp toàn bộ dữ liệu thực nghiệm chẩn đoán trên nền ta
 
 ## 5. Nhóm 3 · Khái quát hóa trên 3 Benchmark Held-out (`VideoChair`, `VidHalluc`, `MVBench`)
 
-![F6 · Held-out τ_effective trên 7 checkpoints](figures/F6_7ckpt_heldout_tau.png)
+![F7 · Held-out τ_effective và Speedup ESR trên 7 checkpoints](figures/F7_7ckpt_heldout_tau_speed.png)
 
 | Checkpoint (GPU) | VideoChair `τ_eff` (Full / Ret10 / Cut) | VideoChair ESR / Parity / ΔRecall | VidHalluc `τ_eff` (Full / Ret10 / Cut) | VidHalluc ESR / Parity / ΔAcc | MVBench `τ_eff` (Full / Ret10 / Cut) | MVBench ESR / Parity / ΔAcc |
 |---|---|---|---|---|---|---|

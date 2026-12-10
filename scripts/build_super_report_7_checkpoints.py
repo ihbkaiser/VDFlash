@@ -510,51 +510,126 @@ def _plot_f2_long_context(models: list[dict[str, Any]], fig_dir: Path) -> None:
     _save_fig(fig, fig_dir / "F2_7ckpt_long_context_collapse")
 
 
-def _plot_f3_deployment_kv(models: list[dict[str, Any]], fig_dir: Path) -> None:
-    fig, axes = plt.subplots(1, 2, figsize=(14.0, 5.4))
+def _plot_f3_speedup_all_budgets(models: list[dict[str, Any]], fig_dir: Path) -> None:
+    """Plot 2x2 End-to-End Speedup (ESR) across SDPA (400..25K) and vdflash_fa (13K, 25K)."""
+    fig, axes = plt.subplots(2, 2, figsize=(14.8, 9.2))
+    bx = np.arange(len(BUDGETS))
+
+    for m in models:
+        sp = m["spec"]
+        axes[0, 0].plot(
+            bx, [m["sweep"][(b, "Full")]["esr"] for b in BUDGETS],
+            label=sp["short"], color=sp["color"], linestyle=sp["ls"], marker=sp["marker"], linewidth=2.0, markersize=6.0,
+        )
+        axes[0, 1].plot(
+            bx, [m["sweep"][(b, "Cut")]["esr"] for b in BUDGETS],
+            label=sp["short"], color=sp["color"], linestyle=sp["ls"], marker=sp["marker"], linewidth=2.0, markersize=6.0,
+        )
+
+    for ax, title in (
+        (axes[0, 0], "F3a · Speedup SDPA ở Full (400/3K A4000; 13K/25K 3090|L4)"),
+        (axes[0, 1], "F3b · Speedup SDPA ở Cut (400/3K A4000; 13K/25K 3090|L4)"),
+    ):
+        ax.axhline(1.0, color="#333333", linestyle=":", linewidth=1.1)
+        ax.set_xticks(bx)
+        ax.set_xticklabels(["400", "3K", "13K", "25K"])
+        ax.set_xlabel("Visual token budget (SDPA)")
+        ax.set_ylabel("ESR × (vs AR cùng phiên GPU)")
+        ax.set_ylim(0.55, 1.92)
+        ax.set_title(title)
+        ax.grid(alpha=0.25)
+    axes[0, 1].legend(fontsize=8.2, ncol=2, loc="upper right", frameon=True)
+
     y = np.arange(len(models))
     h = 0.25
-    gpu_tag = {"DFlash_Balanced": "3090", "DFlash_Sparrow_E2": "3090", "DFlash_Visual10_Self_Distill": "3090",
-               "DFlash_Sparrow_Smatched": "3090", "DSpark_Balanced": "3090", "msd_d1": "L4", "sparrow_3b": "L4"}
-    labels = [f"{m['spec']['short']} ({gpu_tag[m['spec']['key']]})" for m in models]
+    for col_idx, budget, title in (
+        (0, 13000, "F3c · Speedup triển khai vdflash_fa tại 13K"),
+        (1, 25000, "F3d · Speedup triển khai vdflash_fa tại 25K"),
+    ):
+        ax = axes[1, col_idx]
+        labels = []
+        for m in models:
+            g = m["fa"][(budget, "Full")]["gpu"]
+            gt = "L4" if "L4" in g else ("A4000" if "A4000" in g else "3090")
+            labels.append(f"{m['spec']['short']} ({gt})")
+        for offset, (arm, col) in zip((-h, 0.0, h), (("Full", "#1f4e78"), ("Ret10", "#b45309"), ("Cut", "#b03a2e"))):
+            vals = [m["fa"][(budget, arm)]["esr"] for m in models]
+            bars = ax.barh(y + offset, vals, height=h, label=arm, color=col)
+            for bar in bars:
+                w = bar.get_width()
+                ax.text(w + 0.006, bar.get_y() + bar.get_height() / 2, f"{w:.3f}×", va="center", fontsize=7.2)
+        ax.axvline(1.0, color="#333333", linestyle="--", linewidth=1.1)
+        ax.set_yticks(y)
+        ax.set_yticklabels(labels)
+        ax.invert_yaxis()
+        ax.set_xlim(0.72, 1.26)
+        ax.set_xlabel("End-to-End Speedup Ratio (ESR × vs AR cùng phiên GPU)")
+        ax.set_title(title)
+        ax.grid(axis="x", alpha=0.25)
+    axes[1, 0].legend(fontsize=8.5, ncol=3, loc="upper center", bbox_to_anchor=(0.5, -0.14), frameon=True)
+    axes[1, 1].legend(fontsize=8.5, ncol=3, loc="upper center", bbox_to_anchor=(0.5, -0.14), frameon=True)
 
-    for offset, (arm, col) in zip((-h, 0.0, h), (("Full", "#1f4e78"), ("Ret10", "#b45309"), ("Cut", "#b03a2e"))):
-        vals = [m["fa"][(25000, arm)]["esr"] for m in models]
-        bars = axes[0].barh(y + offset, vals, height=h, label=f"25K {arm}", color=col)
-        for bar in bars:
-            w = bar.get_width()
-            axes[0].text(w + 0.005, bar.get_y() + bar.get_height() / 2, f"{w:.3f}×", va="center", fontsize=7.5)
-    axes[0].axvline(1.0, color="#333333", linestyle="--", linewidth=1.1)
-    axes[0].set_yticks(y)
-    axes[0].set_yticklabels(labels)
-    axes[0].invert_yaxis()
-    axes[0].set_xlim(0.75, 1.22)
-    axes[0].set_xlabel("End-to-End Speedup Ratio (ESR × vs AR cùng phiên GPU)")
-    axes[0].set_title("F3a · Speedup thực đo tại 25K (vdflash_fa)")
-    axes[0].grid(axis="x", alpha=0.25)
+    fig.suptitle("So sánh Speedup (ESR ×) trên toàn bộ 7 checkpoints · SDPA (400 → 25K) & vdflash_fa (13K, 25K)", fontsize=12.8, fontweight="bold", y=0.99)
+    fig.tight_layout(rect=[0, 0.03, 1, 0.96])
+    _save_fig(fig, fig_dir / "F3_7ckpt_speedup_all_budgets")
+
+
+def _plot_f4_dsr_and_kv(models: list[dict[str, Any]], fig_dir: Path) -> None:
+    """Plot Decode Speedup Ratio (DSR) at 13K/25K vdflash_fa and 25K Draft KV Cache."""
+    fig, axes = plt.subplots(1, 3, figsize=(15.8, 5.4))
+    y = np.arange(len(models))
+    h = 0.25
+
+    for idx, budget, title in (
+        (0, 13000, "F4a · Decode Speedup DSR × (13K vdflash_fa)"),
+        (1, 25000, "F4b · Decode Speedup DSR × (25K vdflash_fa)"),
+    ):
+        ax = axes[idx]
+        labels = []
+        for m in models:
+            g = m["fa"][(budget, "Full")]["gpu"]
+            gt = "L4" if "L4" in g else ("A4000" if "A4000" in g else "3090")
+            labels.append(f"{m['spec']['short']} ({gt})")
+        for offset, (arm, col) in zip((-h, 0.0, h), (("Full", "#1f4e78"), ("Ret10", "#b45309"), ("Cut", "#b03a2e"))):
+            vals = [m["fa"][(budget, arm)]["dsr"] for m in models]
+            bars = ax.barh(y + offset, vals, height=h, label=arm, color=col)
+            for bar in bars:
+                w = bar.get_width()
+                ax.text(w + 0.012, bar.get_y() + bar.get_height() / 2, f"{w:.2f}×", va="center", fontsize=7.2)
+        ax.axvline(1.0, color="#333333", linestyle="--", linewidth=1.1)
+        ax.set_yticks(y)
+        ax.set_yticklabels(labels if idx == 0 else [])
+        ax.invert_yaxis()
+        ax.set_xlim(0.45, 1.72)
+        ax.set_xlabel("DSR × (tốc độ riêng pha decode)")
+        ax.set_title(title)
+        ax.grid(axis="x", alpha=0.25)
     axes[0].legend(fontsize=8.5, ncol=3, loc="lower center", bbox_to_anchor=(0.5, 1.09), frameon=True)
+    axes[1].legend(fontsize=8.5, ncol=3, loc="lower center", bbox_to_anchor=(0.5, 1.09), frameon=True)
 
+    ax_kv = axes[2]
     for offset, (arm, col) in zip((-h, 0.0, h), (("Full", "#2b5c8f"), ("Ret10", "#d97706"), ("Cut", "#dc2626"))):
         kvs = [max(0.05, m["fa"][(25000, arm)]["kv_mib"]) for m in models]
-        bars = axes[1].barh(y + offset, kvs, height=h, label=f"25K {arm}", color=col)
+        bars = ax_kv.barh(y + offset, kvs, height=h, label=arm, color=col)
         for bar in bars:
             w = bar.get_width()
-            axes[1].text(w * 1.06, bar.get_y() + bar.get_height() / 2, f"{w:.2f}", va="center", fontsize=7.5)
-    axes[1].set_xscale("log")
-    axes[1].set_yticks(y)
-    axes[1].set_yticklabels([m["spec"]["short"] for m in models])
-    axes[1].invert_yaxis()
-    axes[1].set_xlim(0.1, 450)
-    axes[1].set_xlabel("Peak Draft KV Cache tại 25K (MiB, trục log)")
-    axes[1].set_title("F3b · Áp lực Draft KV Cache tại 25K (Full vs Ret10 vs Cut)")
-    axes[1].grid(axis="x", alpha=0.25)
-    axes[1].legend(fontsize=8.5, ncol=3, loc="lower center", bbox_to_anchor=(0.5, 1.09), frameon=True)
-    fig.suptitle("So sánh 7 checkpoints · Hiệu năng Triển khai 25K (vdflash_fa) & Draft KV Cache", fontsize=12.5, fontweight="bold", y=1.02)
+            ax_kv.text(w * 1.06, bar.get_y() + bar.get_height() / 2, f"{w:.2f}", va="center", fontsize=7.2)
+    ax_kv.set_xscale("log")
+    ax_kv.set_yticks(y)
+    ax_kv.set_yticklabels([])
+    ax_kv.invert_yaxis()
+    ax_kv.set_xlim(0.1, 480)
+    ax_kv.set_xlabel("Peak Draft KV Cache 25K (MiB, trục log)")
+    ax_kv.set_title("F4c · Draft KV Cache 25K")
+    ax_kv.grid(axis="x", alpha=0.25)
+    ax_kv.legend(fontsize=8.5, ncol=3, loc="lower center", bbox_to_anchor=(0.5, 1.09), frameon=True)
+
+    fig.suptitle("So sánh 7 checkpoints · Decode Speedup (DSR ×) dưới vdflash_fa & Áp lực Draft KV Cache", fontsize=12.5, fontweight="bold", y=1.03)
     fig.tight_layout()
-    _save_fig(fig, fig_dir / "F3_7ckpt_deployment_speed_kv")
+    _save_fig(fig, fig_dir / "F4_7ckpt_dsr_and_kv")
 
 
-def _plot_f4_replay(models: list[dict[str, Any]], fig_dir: Path) -> None:
+def _plot_f5_replay(models: list[dict[str, Any]], fig_dir: Path) -> None:
     fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.9))
     bx = np.arange(len(BUDGETS))
     for m in models:
@@ -592,10 +667,10 @@ def _plot_f4_replay(models: list[dict[str, Any]], fig_dir: Path) -> None:
             axes[2].text(w + 0.8, bar.get_y() + bar.get_height() / 2, f"{w:.1f}%", va="center", fontsize=7.5)
     fig.suptitle("So sánh 7 checkpoints · Cơ chế Replay Quỹ đạo Cố định (Full vs Cut)", fontsize=12.5, fontweight="bold")
     fig.tight_layout()
-    _save_fig(fig, fig_dir / "F4_7ckpt_replay_mechanics")
+    _save_fig(fig, fig_dir / "F5_7ckpt_replay_mechanics")
 
 
-def _plot_f5_attention(models: list[dict[str, Any]], fig_dir: Path) -> None:
+def _plot_f6_attention(models: list[dict[str, Any]], fig_dir: Path) -> None:
     fig, axes = plt.subplots(1, 2, figsize=(13.5, 5.1))
     bx = np.arange(len(BUDGETS))
     for m in models:
@@ -629,32 +704,58 @@ def _plot_f5_attention(models: list[dict[str, Any]], fig_dir: Path) -> None:
     axes[1].legend(fontsize=8.2, ncol=3, loc="upper center", bbox_to_anchor=(0.48, -0.15), frameon=True)
     fig.suptitle("So sánh 7 checkpoints · Cơ chế Attention Sink vào Visual Context", fontsize=12.5, fontweight="bold")
     fig.tight_layout()
-    _save_fig(fig, fig_dir / "F5_7ckpt_attention_sinks")
+    _save_fig(fig, fig_dir / "F6_7ckpt_attention_sinks")
 
 
-def _plot_f6_heldout(models: list[dict[str, Any]], fig_dir: Path) -> None:
-    fig, axes = plt.subplots(1, 3, figsize=(15.5, 5.1))
+def _plot_f7_heldout(models: list[dict[str, Any]], fig_dir: Path) -> None:
+    """Plot 2x3 Held-out comparison: tau_effective (top) and ESR speedup (bottom)."""
+    fig, axes = plt.subplots(2, 3, figsize=(15.6, 8.9))
     datasets = (("videochair", "VideoChair (N=100)"), ("vidhalluc", "VidHalluc (N=100)"), ("mvbench", "MVBench (N=500)"))
     y = np.arange(len(models))
     h = 0.25
     for idx, (ds, title) in enumerate(datasets):
+        labels = []
+        for m in models:
+            g = m["heldout"][(ds, "Full")]["gpu"]
+            gt = "L4" if "L4" in g else ("3090" if "3090" in g else "A4000")
+            labels.append(f"{m['spec']['short']} ({gt})")
+
+        ax_t = axes[0, idx]
         for offset, (arm, col) in zip((-h, 0.0, h), (("Full", "#1f4e78"), ("Ret10", "#d97706"), ("Cut", "#b03a2e"))):
             vals = [m["heldout"][(ds, arm)]["tau_effective"] for m in models]
-            bars = axes[idx].barh(y + offset, vals, height=h, label=arm, color=col)
+            bars = ax_t.barh(y + offset, vals, height=h, label=arm, color=col)
             for bar in bars:
                 w = bar.get_width()
-                axes[idx].text(w + 0.04, bar.get_y() + bar.get_height() / 2, f"{w:.2f}", va="center", fontsize=7.0)
-        axes[idx].set_yticks(y)
-        axes[idx].set_yticklabels([m["spec"]["short"] for m in models] if idx == 0 else [])
-        axes[idx].invert_yaxis()
-        axes[idx].set_xlim(0, 4.9)
-        axes[idx].set_xlabel("τ_effective (SDPA)")
-        axes[idx].set_title(title)
-        axes[idx].grid(axis="x", alpha=0.25)
-    axes[0].legend(fontsize=8.5, ncol=3, loc="lower center", bbox_to_anchor=(0.5, 1.09), frameon=True)
-    fig.suptitle("So sánh 7 checkpoints · Khái quát hóa trên 3 Benchmark Held-out (SDPA)", fontsize=12.5, fontweight="bold")
-    fig.tight_layout()
-    _save_fig(fig, fig_dir / "F6_7ckpt_heldout_tau")
+                ax_t.text(w + 0.05, bar.get_y() + bar.get_height() / 2, f"{w:.2f}", va="center", fontsize=6.9)
+        ax_t.set_yticks(y)
+        ax_t.set_yticklabels([m["spec"]["short"] for m in models] if idx == 0 else [])
+        ax_t.invert_yaxis()
+        ax_t.set_xlim(0, 4.95)
+        ax_t.set_xlabel("τ_effective (SDPA)")
+        ax_t.set_title(f"{title} · τ_effective")
+        ax_t.grid(axis="x", alpha=0.25)
+
+        ax_s = axes[1, idx]
+        for offset, (arm, col) in zip((-h, 0.0, h), (("Full", "#1f4e78"), ("Ret10", "#d97706"), ("Cut", "#b03a2e"))):
+            vals = [m["heldout"][(ds, arm)]["esr"] for m in models]
+            bars = ax_s.barh(y + offset, vals, height=h, label=arm, color=col)
+            for bar in bars:
+                w = bar.get_width()
+                ax_s.text(w + 0.015, bar.get_y() + bar.get_height() / 2, f"{w:.2f}×", va="center", fontsize=6.9)
+        ax_s.axvline(1.0, color="#333333", linestyle="--", linewidth=1.0)
+        ax_s.set_yticks(y)
+        ax_s.set_yticklabels(labels if idx == 0 else [])
+        ax_s.invert_yaxis()
+        ax_s.set_xlim(0.75, 2.02)
+        ax_s.set_xlabel("ESR × (vs AR cùng phiên GPU)")
+        ax_s.set_title(f"{title} · Speedup ESR ×")
+        ax_s.grid(axis="x", alpha=0.25)
+
+    handles, leg_labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, leg_labels, loc="upper center", bbox_to_anchor=(0.5, 0.955), ncol=3, fontsize=9.0, frameon=True)
+    fig.suptitle("So sánh 7 checkpoints · Khái quát hóa Held-out: τ_effective & Speedup ESR × (SDPA)", fontsize=12.6, fontweight="bold", y=0.99)
+    fig.tight_layout(rect=[0, 0, 1, 0.92])
+    _save_fig(fig, fig_dir / "F7_7ckpt_heldout_tau_speed")
 
 
 def _write_tables_and_report(models: list[dict[str, Any]], tables_dir: Path) -> None:
@@ -782,9 +883,11 @@ def _write_tables_and_report(models: list[dict[str, Any]], tables_dir: Path) -> 
         "  - `DFlash Sparrow-Smatched` phản ứng trung gian (`25K Full` tụt về `1.752`, `Cut` cứu lên `2.245`, `Δτ = +0.493`), tương đồng về bản chất với `Sparrow-Paper` ở mức độ nhẹ hơn.",
         "  - `DSpark Balanced` là checkpoint duy nhất mà `Cut` làm giảm `τ_eff` ở mọi budget (`Δτ = -0.078` đến `-0.122`), cho thấy draft phụ thuộc trực tiếp vào visual context hơn dù mức `τ_eff` nền thấp (`1.82–2.10`).",
         "",
-        "## 3. Nhóm 1A-FA · Hiệu năng Triển khai (`vdflash_fa`, `13K` & `25K`) & Áp lực Draft KV Cache",
+        "## 3. Nhóm 1A & 1A-FA · Speedup Thực Đo (`ESR ×`, `DSR ×`) & Áp lực Draft KV Cache",
         "",
-        "![F3 · Deployment Speedup và Draft KV Cache](figures/F3_7ckpt_deployment_speed_kv.png)",
+        "![F3 · Speedup ESR 7 checkpoints qua các budget SDPA và vdflash_fa](figures/F3_7ckpt_speedup_all_budgets.png)",
+        "",
+        "![F4 · Decode Speedup DSR và Draft KV Cache 25K](figures/F4_7ckpt_dsr_and_kv.png)",
         "",
         "| Checkpoint (GPU) | 13K Full (τ / ESR) | 13K Ret10 (τ / ESR) | 13K Cut (τ / ESR) | 25K Full (τ / ESR) | 25K Ret10 (τ / ESR) | 25K Cut (τ / ESR) | KV 25K Full → Ret10 → Cut (MiB) |",
         "|---|---|---|---|---|---|---|---|",
@@ -815,9 +918,9 @@ def _write_tables_and_report(models: list[dict[str, Any]], tables_dir: Path) -> 
         "",
         "## 4. Nhóm 1B & 2 · Cơ chế Attention Sink & Fixed-Trajectory Replay",
         "",
-        "![F4 · Replay Fixed-Trajectory Full vs Cut](figures/F4_7ckpt_replay_mechanics.png)",
+        "![F5 · Replay Fixed-Trajectory Full vs Cut](figures/F5_7ckpt_replay_mechanics.png)",
         "",
-        "![F5 · Attention Sink vào Visual Context](figures/F5_7ckpt_attention_sinks.png)",
+        "![F6 · Attention Sink vào Visual Context](figures/F6_7ckpt_attention_sinks.png)",
         "",
         "| Checkpoint | Visual Mass Full (`400 → 25K`) | 400 Replay (JSD / Full → Cut Hit@1 / Δ) | 13K Replay (JSD / Full → Cut Hit@1 / Δ) | 25K Replay (JSD / Full → Cut Hit@1 / Δ) |",
         "|---|---|---|---|---|",
@@ -842,7 +945,7 @@ def _write_tables_and_report(models: list[dict[str, Any]], tables_dir: Path) -> 
         "",
         "## 5. Nhóm 3 · Khái quát hóa trên 3 Benchmark Held-out (`VideoChair`, `VidHalluc`, `MVBench`)",
         "",
-        "![F6 · Held-out τ_effective trên 7 checkpoints](figures/F6_7ckpt_heldout_tau.png)",
+        "![F7 · Held-out τ_effective và Speedup ESR trên 7 checkpoints](figures/F7_7ckpt_heldout_tau_speed.png)",
         "",
         "| Checkpoint (GPU) | VideoChair `τ_eff` (Full / Ret10 / Cut) | VideoChair ESR / Parity / ΔRecall | VidHalluc `τ_eff` (Full / Ret10 / Cut) | VidHalluc ESR / Parity / ΔAcc | MVBench `τ_eff` (Full / Ret10 / Cut) | MVBench ESR / Parity / ΔAcc |",
         "|---|---|---|---|---|---|---|",
@@ -1006,10 +1109,10 @@ def export_super_report_pdf(md_path: Path, pdf_path: Path) -> None:
   img {{
     display: block;
     max-width: 100%;
-    max-height: 112mm;
+    max-height: 124mm;
     width: auto;
     height: auto;
-    margin: 6px auto 8px auto;
+    margin: 5px auto 7px auto;
     break-inside: avoid;
   }}
   p:has(> img) {{
@@ -1056,14 +1159,15 @@ def main() -> None:
 
     _plot_f1_cut_and_sweep(models, fig_dir)
     _plot_f2_long_context(models, fig_dir)
-    _plot_f3_deployment_kv(models, fig_dir)
-    _plot_f4_replay(models, fig_dir)
-    _plot_f5_attention(models, fig_dir)
-    _plot_f6_heldout(models, fig_dir)
+    _plot_f3_speedup_all_budgets(models, fig_dir)
+    _plot_f4_dsr_and_kv(models, fig_dir)
+    _plot_f5_replay(models, fig_dir)
+    _plot_f6_attention(models, fig_dir)
+    _plot_f7_heldout(models, fig_dir)
     _write_tables_and_report(models, tables_dir)
     pdf_out = PACK / "Bao_cao_sieu_tong_hop_7_checkpoints.pdf"
     export_super_report_pdf(PACK / "README.md", pdf_out)
-    print(f"Built 7-checkpoint super-report at {PACK / 'README.md'} and {pdf_out} with 6 figure pairs and 6 CSV tables.")
+    print(f"Built 7-checkpoint super-report at {PACK / 'README.md'} and {pdf_out} with 7 figure pairs and 6 CSV tables.")
 
 
 if __name__ == "__main__":
