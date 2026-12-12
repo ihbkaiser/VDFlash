@@ -46,6 +46,7 @@ class ArmSpec:
     visual_retention: float | None  # None => full visual (100%)
     visual_selector: str  # "temporal_spatial" or "prefix"
     zero_visual: bool = False
+    tree_budget: int | None = None
 
 
 @dataclass(frozen=True)
@@ -63,11 +64,19 @@ def _valid_variant_name(value: str) -> bool:
 
 def parse_arm_spec(raw: str) -> ArmSpec:
     parts = raw.split(":")
-    if len(parts) != 4:
+    if len(parts) not in (4, 5):
         raise ValueError(
-            f"Invalid arm spec {raw!r}; expected NAME:MODEL:full|zero|FLOAT:temporal_spatial|prefix"
+            f"Invalid arm spec {raw!r}; expected NAME:MODEL:full|zero|FLOAT:temporal_spatial|prefix[:glanceN]"
         )
-    name, model_key, retention_raw, selector = parts
+    name, model_key, retention_raw, selector = parts[:4]
+    tree_budget: int | None = None
+    if len(parts) == 5:
+        tree_tag = parts[4].strip()
+        if not tree_tag.startswith("glance") or not tree_tag[len("glance") :].isdigit():
+            raise ValueError(f"Invalid tree spec {tree_tag!r} in {raw!r}; expected glance<N>")
+        tree_budget = int(tree_tag[len("glance") :])
+        if tree_budget <= 0:
+            raise ValueError(f"tree_budget must be > 0, got {tree_budget}")
     if not _valid_variant_name(name):
         raise ValueError(f"Invalid arm name {name!r}")
     if not _valid_variant_name(model_key):
@@ -86,6 +95,7 @@ def parse_arm_spec(raw: str) -> ArmSpec:
         visual_retention=retention,
         visual_selector=selector,
         zero_visual=retention_raw == "zero",
+        tree_budget=tree_budget,
     )
 
 
@@ -680,19 +690,40 @@ def _evaluate_sample_all_arms(
         with torch.inference_mode():
             _sync(device)
             spec_started = time.perf_counter()
-            spec_output = draft.spec_generate(
-                target,
-                input_ids,
-                max_new_tokens=max_new_tokens,
-                stop_token_ids=stop_ids,
-                temperature=0.0,
-                position_ids=position_ids,
-                target_kwargs=target_kwargs,
-                visual_retention=arm.visual_retention,
-                visual_selector=arm.visual_selector,
-                profile_timing=True,
-                **({"zero_visual": True} if arm.zero_visual else {}),
-            )
+            if arm.tree_budget is not None:
+                from src.analyze.Validate_Sparrow_hypothesises.glance_tree_adapter import (
+                    spec_generate_glance_tree,
+                )
+
+                spec_output = spec_generate_glance_tree(
+                    draft,
+                    target,
+                    input_ids,
+                    tree_budget=arm.tree_budget,
+                    max_new_tokens=max_new_tokens,
+                    stop_token_ids=stop_ids,
+                    temperature=0.0,
+                    position_ids=position_ids,
+                    target_kwargs=target_kwargs,
+                    visual_retention=arm.visual_retention,
+                    visual_selector=arm.visual_selector,
+                    zero_visual=arm.zero_visual,
+                    profile_timing=True,
+                )
+            else:
+                spec_output = draft.spec_generate(
+                    target,
+                    input_ids,
+                    max_new_tokens=max_new_tokens,
+                    stop_token_ids=stop_ids,
+                    temperature=0.0,
+                    position_ids=position_ids,
+                    target_kwargs=target_kwargs,
+                    visual_retention=arm.visual_retention,
+                    visual_selector=arm.visual_selector,
+                    profile_timing=True,
+                    **({"zero_visual": True} if arm.zero_visual else {}),
+                )
             _sync(device)
             spec_seconds = time.perf_counter() - spec_started
 
@@ -728,6 +759,12 @@ def _evaluate_sample_all_arms(
             "visual_retention_requested": arm.visual_retention,
             "visual_selector": arm.visual_selector,
             **({"zero_visual": True} if arm.zero_visual else {}),
+            **({"tree_budget": arm.tree_budget} if arm.tree_budget is not None else {}),
+            **(
+                {"mean_verify_len": float(metrics["mean_verify_len"])}
+                if "mean_verify_len" in metrics
+                else {}
+            ),
             "visual_tokens_retained": int(metrics.get("visual_tokens_retained", visual_count)),
             "visual_retention_actual": float(metrics.get("visual_retention_actual", 1.0)),
             "parity": bool(parity),
@@ -985,6 +1022,7 @@ def main() -> int:
                 "visual_retention": arm.visual_retention,
                 "visual_selector": arm.visual_selector,
                 **({"zero_visual": True} if arm.zero_visual else {}),
+                **({"tree_budget": arm.tree_budget} if arm.tree_budget is not None else {}),
             }
             for arm in arms
         ],
