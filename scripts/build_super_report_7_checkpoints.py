@@ -53,6 +53,170 @@ GLANCE_MODELS = (
     {"key": "DFlash_Sparrow_Smatched", "prefix": "Smatched", "label": "DFlash Sparrow-Smatched", "short": "DFlash Smatched", "color": "#9467bd"},
 )
 
+CHECKPOINT_PROFILES = (
+    {
+        "key": "DFlash_Balanced",
+        "short": "DFlash Bal",
+        "label": "DFlash Balanced",
+        "branch": "Block-Diffusion",
+        "arch_class": "DFlashDraftModel",
+        "draft_layers": 3,
+        "heads": "16Q / 2KV (GQA)",
+        "block_or_tree": "Block 16 (+ GLANCE N=30/63)",
+        "params_non_emb": "252.20M",
+        "params_total": "252.20M",
+        "target_taps": "[1, 9, 17, 25, 33] (chung)",
+        "visual_layers": [1, 9, 17, 25, 33],
+        "text_layers": [1, 9, 17, 25, 33],
+        "ivsb_layer": None,
+        "conditioning": "Shared FC (10,240->2,048) + RMSNorm, 3D M-RoPE",
+        "train_data": "P1: ShareGPT-68K (5 ep, 6129) -> P2: LLaVA-68K (6 ep)",
+        "train_recipe": "Full 100% visual; batch 1x32x2=64; 512 anchors; dflash loss gamma=7.0",
+        "step_or_epoch": "P2 step 6375 (6 ep)",
+        "source_hf": "Tphuc15/qwen25vl-3b-depth1-depth3",
+        "local_path": "dataset/qwen25vl-3b-depth1-depth3/qwen25vl-3b-dflash-llava68k-h32-depth3-latest/training_state.pt",
+        "handover_note": "Mốc nền (baseline) Block-Diffusion chuẩn; giữ Full ổn định nhất ở 25K (25K/400 = 0.884x Native, 0.865x G63).",
+    },
+    {
+        "key": "DFlash_Sparrow_E2",
+        "short": "DFlash E2",
+        "label": "DFlash Sparrow-E2",
+        "branch": "Block-Diffusion",
+        "arch_class": "DFlashDraftModel (modality_specific)",
+        "draft_layers": 3,
+        "heads": "16Q / 2KV (GQA)",
+        "block_or_tree": "Block 16 (+ GLANCE N=30/63)",
+        "params_non_emb": "252.20M",
+        "params_total": "252.20M",
+        "target_taps": "Text [26..34] | Vis [13..21]",
+        "visual_layers": [13, 15, 17, 19, 21],
+        "text_layers": [26, 28, 30, 32, 34],
+        "ivsb_layer": None,
+        "conditioning": "modality_specific: Text FC (10,240->2,048) + Visual fixed_mean (0 param thêm)",
+        "train_data": "P2: LLaVA-68K legacy prompt profile",
+        "train_recipe": "Full 100% visual; batch 16x1x4=64; 512 anchors; gamma=7.0; tách tầng theo modality",
+        "step_or_epoch": "P2 step 6372 (6 ep)",
+        "source_hf": "ihbkaiser/qwen25vl-3b-msd-checkpoints (sparrow-version2-checkpoints.zip)",
+        "local_path": "artifacts/sparrow-version2/checkpoints/phase2/qwen25vl-3b-dflash-llava68k-sparrow-version2-sparrow-e2-d3/qwen25vl-3b-dflash-llava68k-sparrow-version2-sparrow-e2-d3-step6372/training_state.pt",
+        "handover_note": "Cần config riêng qwen2.5-vl-3b-sparrow-e2.json; hạ Visual Mass 25K xuống thấp nhất nhóm DFlash (39.0%), mạnh nhất ở Cut + G63 (3.364).",
+    },
+    {
+        "key": "DFlash_Visual10_Self_Distill",
+        "short": "DFlash V10",
+        "label": "DFlash Visual-10% Self-Distill",
+        "branch": "Block-Diffusion",
+        "arch_class": "DFlashDraftModel",
+        "draft_layers": 3,
+        "heads": "16Q / 2KV (GQA)",
+        "block_or_tree": "Block 16 (+ GLANCE N=30/63)",
+        "params_non_emb": "252.20M",
+        "params_total": "252.20M",
+        "target_taps": "[1, 9, 17, 25, 33] (chung)",
+        "visual_layers": [1, 9, 17, 25, 33],
+        "text_layers": [1, 9, 17, 25, 33],
+        "ivsb_layer": None,
+        "conditioning": "Shared FC + RMSNorm; post-train giữ 10% visual (temporal_spatial)",
+        "train_data": "Post-train 1,593 mẫu từ DFlash Bal step 6375",
+        "train_recipe": "Self-distill dual loss (Target CE + 0.5*KL teacher Full, T=1.0); batch 4x2x4=32; 128 anchors",
+        "step_or_epoch": "148 steps (3 ep, 4xB200)",
+        "source_hf": "ihbkaiser/qwen25vl-3b-msd-checkpoints (visual10-1593-b200-batch4-accumfix-latest.zip)",
+        "local_path": "artifacts/ihbkaiser_qwen25vl-3b-msd-checkpoints/extracted/visual10-1593-b200-batch4-accumfix-latest/training_state.pt",
+        "handover_note": "Đạt đỉnh Native Ret10 & đứng #1 GLANCE G63 ở 400 (3.876), 3K (3.694), 13K (3.431 / ESR 1.237x); vẫn giữ 1.135x ở 25K Full.",
+    },
+    {
+        "key": "DFlash_Sparrow_Smatched",
+        "short": "DFlash Smatched",
+        "label": "DFlash Sparrow-Smatched",
+        "branch": "Block-Diffusion",
+        "arch_class": "DFlashDraftModel (+ IVSB & Rec-1)",
+        "draft_layers": 3,
+        "heads": "16Q / 2KV (GQA)",
+        "block_or_tree": "Block 16 (+ GLANCE N=30/63)",
+        "params_non_emb": "252.20M",
+        "params_total": "252.20M",
+        "target_taps": "[1..33] | IVSB L17",
+        "visual_layers": [1, 9, 17, 25, 33],
+        "text_layers": [1, 9, 17, 25, 33],
+        "ivsb_layer": 17,
+        "conditioning": "dflash_sparrow=True: IVSB thay visual bằng layer 17 + recursive_steps=1 (weight 1.0)",
+        "train_data": "P2: LLaVA-68K (68K nguồn / 17K shard)",
+        "train_recipe": "Train Full với IVSB L17 + 1 bước hồi quy; batch 16x1x4=64; 512 anchors; gamma=7.0",
+        "step_or_epoch": "P2 step 6372 (6 ep)",
+        "source_hf": "ihbkaiser/qwen25vl-3b-msd-checkpoints (outputs-sparrow-dflash-3b.tar.gz)",
+        "local_path": "artifacts/outputs-sparrow-dflash-3b/outputs/phase2/qwen25vl-3b-dflash-llava68k-sparrow-smatched-depth3/qwen25vl-3b-dflash-llava68k-sparrow-smatched-depth3-step6372/training_state.pt",
+        "handover_note": "Nạp strict=True với balanced.json; Full 25K tụt mạnh (Δτ Cut-Full=+0.715 G63) nhưng Cut G63 dẫn đầu 25K toàn cục (τ=3.386, ESR=1.143x).",
+    },
+    {
+        "key": "DSpark_Balanced",
+        "short": "DSpark Bal",
+        "label": "DSpark Balanced",
+        "branch": "Block-Diffusion + Markov",
+        "arch_class": "DSparkDraftModel",
+        "draft_layers": 3,
+        "heads": "16Q / 2KV (GQA)",
+        "block_or_tree": "Block 7 (N/A GLANCE)",
+        "params_non_emb": "329.99M",
+        "params_total": "329.99M",
+        "target_taps": "[1, 9, 17, 25, 33] (dspark)",
+        "visual_layers": [1, 9, 17, 25, 33],
+        "text_layers": [1, 9, 17, 25, 33],
+        "ivsb_layer": None,
+        "conditioning": "DSpark Projector + Markov Head (rank=256) + Confidence Head (alpha=1.0)",
+        "train_data": "P1: ShareGPT-68K -> P2: LLaVA-68K (cache riêng có target_last_hidden_states)",
+        "train_recipe": "CE + L1 + Confidence/Markov loss; block=7; tạo phụ thuộc token kề trước trong block",
+        "step_or_epoch": "P2 step 6372",
+        "source_hf": "ihbkaiser/qwen25vl-3b-msd-checkpoints (dspark_3layer.zst)",
+        "local_path": "results/dspark_visualcut_attention/dspark_vdc15_20261103/ (checkpoint_manifest / balanced step 6372)",
+        "handover_note": "Checkpoint duy nhất mà Cut làm giảm τ ở cả 4 budget (phụ thuộc visual); block=7 + Markov Head nên chưa gắn GLANCE (ghi N/A).",
+    },
+    {
+        "key": "msd_d1",
+        "short": "MSD-d1",
+        "label": "MSD-Qwen2.5VL-3B-d1",
+        "branch": "EAGLE-2 Tree-Draft",
+        "arch_class": "MSDDraftModel (eagle_msd)",
+        "draft_layers": 1,
+        "heads": "16Q / 2KV (GQA)",
+        "block_or_tree": "AR Tree 5x10 (max=59)",
+        "params_non_emb": "85.47M",
+        "params_total": "396.63M (gồm embed)",
+        "target_taps": "last hidden (tầng 35)",
+        "visual_layers": [35],
+        "text_layers": [35],
+        "ivsb_layer": None,
+        "conditioning": "fc([e_{t+1}; h_last[t]]) + shifted alignment (t+2); rope_mode=1d",
+        "train_data": "ShareGPT-68K + LLaVA-Pretrain (DATA_CONTRACT msd_sparrow3b_cache_v1)",
+        "train_recipe": "Curriculum 40 epochs: ep 1-20 text-only (p_vis=0), ep 21-40 tăng dần visual; batch 16 (4xB200)",
+        "step_or_epoch": "40 epochs (4,250 steps/ep)",
+        "source_hf": "Local retrain branch msd-3b-retrain",
+        "local_path": "checkpoints/MSD-Sparrow-Qwen2.5-VL-3B-Instruct/msd/export/MSD-Qwen2.5VL-3B-Instruct-d1/pytorch_model.bin",
+        "handover_note": "KV Draft nhỏ nhất (24.27 MiB Full / 0.17 MiB Cut) nhờ 1L GQA 2KV; Full 25K sụp nặng (1.550) nhưng Cut đạt τ=3.35–3.75.",
+    },
+    {
+        "key": "sparrow_3b",
+        "short": "Sparrow-Paper",
+        "label": "Sparrow-Qwen2.5-VL-3B",
+        "branch": "EAGLE-2 Tree-Draft",
+        "arch_class": "cnets_sparrow.Model (MHA)",
+        "draft_layers": 1,
+        "heads": "16Q / 16KV (MHA, 8x KV)",
+        "block_or_tree": "AR Tree 3x8 (max=30)",
+        "params_non_emb": "92.81M",
+        "params_total": "403.98M (gồm embed)",
+        "target_taps": "Text last (35) | IVSB L18",
+        "visual_layers": [18],
+        "text_layers": [35],
+        "ivsb_layer": 18,
+        "conditioning": "Eq.3 IVSB (z_vis = hidden_states[18], bỏ FC ở visual) + FC([norm(e); h]); VATA Cut khi infer",
+        "train_data": "P1: ShareGPT-68K text (20 ep) -> P2: LLaVA-68K (20 ep)",
+        "train_recipe": "P1 lr=3e-5 (SmoothL1+softCE); P2 lr=3e-6 với IVSB L18 + MTP=1 step + noise std=0.2 (10*L1+rank)",
+        "step_or_epoch": "P1 20 ep + P2 20 ep (4xB200)",
+        "source_hf": "Local retrain branch sparrow-3b-train",
+        "local_path": "checkpoints/MSD-Sparrow-Qwen2.5-VL-3B-Instruct/sparrow/export/Sparrow-Qwen2.5-VL-3B-Instruct/pytorch_model.bin",
+        "handover_note": "16 KV heads khiến Draft KV nặng gấp 8x MSD-d1 (194.13 MiB ở 25K Full); IVSB giúp miễn nhiễm đến 3K, Cut/Ret10 đạt 1.168x ở 13K FA.",
+    },
+)
+
 CHECKPOINTS = (
     {
         "key": "DFlash_Balanced",
@@ -1198,6 +1362,118 @@ def _plot_f10_s2_s3_dynamics(models: list[dict[str, Any]], fig_dir: Path) -> Non
     _save_fig(fig, fig_dir / "F10_7ckpt_s2_s3_dynamics")
 
 
+def _plot_f0_architecture_and_training(fig_dir: Path) -> None:
+    """Draw handover architectural & training blueprint for all 7 checkpoints (F0)."""
+    from matplotlib.patches import FancyBboxPatch
+
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(16.0, 8.8), gridspec_kw={"width_ratios": [1.05, 1.18]})
+
+    # Left Panel: Architectural archetypes & inference verification topology
+    ax_l.set_xlim(-0.2, 10.8)
+    ax_l.set_ylim(0, 10)
+    ax_l.axis("off")
+    ax_l.set_title("F0a · 3 Họ Kiến trúc Drafter & Cơ chế Suy luận trên Target Qwen2.5-VL-3B (36 tầng)", fontsize=10.4, fontweight="bold", pad=8)
+
+    def _box(ax, x, y, w, h, title, body, fc="#f8fafc", ec="#334e68", title_c="#102a43", lw=1.4, fs_t=8.2, fs_b=6.7, align="left"):
+        p = FancyBboxPatch((x, y), w, h, boxstyle="round,pad=0.10,rounding_size=0.15", facecolor=fc, edgecolor=ec, linewidth=lw, zorder=3)
+        ax.add_patch(p)
+        ax.text(x + w / 2, y + h - 0.18, title, ha="center", va="top", fontsize=fs_t, fontweight="bold", color=title_c, zorder=4)
+        bx = x + w / 2 if align == "center" else x + 0.16
+        ax.text(bx, y + h - 0.50, body, ha=align, va="top", fontsize=fs_b, color="#243b53", linespacing=1.30, zorder=4)
+
+    # Target box at top
+    _box(
+        ax_l, 0.0, 8.30, 10.60, 1.40,
+        "TARGET ĐÓNG BĂNG · Qwen/Qwen2.5-VL-3B-Instruct (36L, d=2048, vocab=151,936, bf16)",
+        "Xử lý đầy đủ Visual Tokens (400 / 3K / 13K / 25K) + Text · Cung cấp Hidden States cho Drafter & Verify song song (SDPA / vdflash_fa)\nTrong Cut / Ret10: CHỈ Drafter bị cắt hoặc lọc KV thị giác (temporal_spatial); Target luôn giữ 100% ngữ cảnh gốc.",
+        fc="#e6eff8", ec="#1f4e78", lw=1.8, fs_t=7.3, fs_b=6.5, align="center",
+    )
+
+    # Archetype 1: DFlash (4 checkpoints)
+    _box(
+        ax_l, 0.55, 4.95, 10.05, 2.80,
+        "HỌ 1 · BLOCK-DIFFUSION 1-PASS (4 DFlash: 3L · 16Q/2KV GQA · 252.20M · Block=16 · M-RoPE)",
+        "• Balanced: Tap [1, 9, 17, 25, 33] -> Shared FC (10,240->2,048) · P1 ShareGPT-68K -> P2 LLaVA-68K (step 6375).\n"
+        "• Sparrow-E2: Modality-Specific — Text [26..34] (FC) | Visual [13..21] Fixed-Mean (0 param thêm) · P2 step 6372.\n"
+        "• Visual-10% Self-Distill: Khởi tạo từ Balanced, post-train 1,593 mẫu @ 10% vis (148 steps, dual CE + 0.5*KL Full).\n"
+        "• Sparrow-Smatched: Tap [1..33] + IVSB tầng 17 + Recursive 1 bước (P2 step 6372) -> Cut/Ret10 mạnh ở context dài.\n"
+        "=> 1-pass (~0.37–0.50s tại 25K L4): Verify Block=16 tuyến tính (Native) HOẶC gắn cây GLANCE N=30 / 63 (TM).",
+        fc="#eef7ff", ec="#1f77b4", title_c="#145388", lw=1.6, fs_t=7.0, fs_b=6.45,
+    )
+
+    # Archetype 2: DSpark
+    _box(
+        ax_l, 0.55, 2.95, 10.05, 1.55,
+        "HỌ 2 · BLOCK-DIFFUSION + MARKOV (DSpark Balanced: 3L · 16Q/2KV · 329.99M · Block=7)",
+        "• Tap [1..33] qua DSpark Projector -> Markov Head (rank=256, phụ thuộc token kề trước) + Confidence Head (alpha=1.0).\n"
+        "• Train P2 LLaVA-68K step 6372 (CE + L1 + Confidence). Có cấu trúc Markov tuần tự cục bộ => Không gắn GLANCE (TM = N/A).",
+        fc="#f9f3ef", ec="#8c564b", title_c="#5e362e", lw=1.5, fs_t=7.0, fs_b=6.45,
+    )
+
+    # Archetype 3: EAGLE-2 Tree Draft (MSD-d1 & Sparrow-Paper)
+    _box(
+        ax_l, 0.55, 0.25, 10.05, 2.25,
+        "HỌ 3 · EAGLE-2 AR TREE-DRAFT (2 Tree-Draft: 1L · AR 3–5 bước/vòng · 1D RoPE)",
+        "• MSD-Qwen2.5VL-3B-d1: 1L GQA (16Q/2KV, 85.47M non-emb), fc([e; h_last]), rope=1d · Curriculum 40 ep (20 text + 20 vis).\n"
+        "  Dựng cây depth=5, top_k=10, max=59 nút (Draft 25K L4: 1.50s Cut / 4.24s Full) · Draft KV nhẹ (24.3 MiB -> 0.17 MiB).\n"
+        "• Sparrow-Qwen2.5-VL-3B: 1L MHA (16Q/16KV, 92.81M non-emb, 8x KV MSD), IVSB tầng 18 + MTP=1 (20 ep P1 + 20 ep P2).\n"
+        "  Dựng cây depth=3, top_k=8, max=30 nút (Draft 25K L4: 0.77s Cut / 1.93s Full) · Draft KV nặng (194.1 MiB -> 1.32 MiB).",
+        fc="#fff5ec", ec="#d95f02", title_c="#9a3412", lw=1.6, fs_t=7.0, fs_b=6.4,
+    )
+
+    # Clean orthogonal bus in left margin gutter (never crossing boxes or text)
+    bus_x = 0.18
+    ax_l.plot([bus_x, bus_x], [1.35, 8.20], color="#334e68", linewidth=1.6, zorder=1)
+    for y_dst, c_dst in ((6.35, "#1f77b4"), (3.72, "#8c564b"), (1.35, "#d95f02")):
+        ax_l.annotate("", xy=(0.45, y_dst), xytext=(bus_x, y_dst), arrowprops=dict(arrowstyle="-|>", color=c_dst, lw=1.6, mutation_scale=12), zorder=2)
+
+    # Right Panel: Target Layer Tap Map (0..35) + Param & KV Head Specs
+    ax_r.set_title("F0b · Bản đồ Trích xuất Tầng Target (0..35), Số KV Heads & Quy mô Train", fontsize=10.6, fontweight="bold", pad=8)
+    ck_map = {sp["key"]: sp for sp in CHECKPOINTS}
+    colors_by_key = {k: v["color"] for k, v in ck_map.items()}
+    y_pos = np.arange(len(CHECKPOINT_PROFILES))
+
+    for idx_p, prof in enumerate(CHECKPOINT_PROFILES):
+        # Background decoder rail 0..35
+        ax_r.plot([0, 35], [idx_p, idx_p], color="#d9e2ec", linewidth=4.0, zorder=1, solid_capstyle="round")
+        c_main = colors_by_key[prof["key"]]
+        if prof["key"] == "DFlash_Sparrow_E2":
+            ax_r.scatter(prof["visual_layers"], [idx_p - 0.14] * len(prof["visual_layers"]), color="#2ca02c", marker="s", s=55, zorder=4)
+            ax_r.scatter(prof["text_layers"], [idx_p + 0.14] * len(prof["text_layers"]), color="#1f77b4", marker="o", s=55, zorder=4)
+        else:
+            taps = prof["text_layers"]
+            ax_r.scatter(taps, [idx_p] * len(taps), color=c_main, marker="o", s=62, zorder=4)
+        if prof["ivsb_layer"] is not None:
+            ax_r.scatter([prof["ivsb_layer"]], [idx_p], color="#f59e0b", edgecolor="#111827", marker="*", s=165, zorder=6)
+
+        badge = f"{prof['draft_layers']}L · {prof['heads'].split()[0]}/{prof['heads'].split()[2]} · {prof['params_non_emb']} | {prof['step_or_epoch']}"
+        ax_r.text(36.4, idx_p, badge, va="center", ha="left", fontsize=7.5, color="#102a43", fontweight="medium")
+
+    ax_r.set_yticks(y_pos)
+    ax_r.set_yticklabels([p["short"] for p in CHECKPOINT_PROFILES], fontsize=8.8, fontweight="bold")
+    ax_r.set_ylim(len(CHECKPOINT_PROFILES) - 0.35, -1.05)
+    ax_r.set_xlim(-1.2, 65.0)
+    ax_r.set_xticks([0, 9, 17, 25, 35])
+    ax_r.set_xticklabels(["L0", "L9", "L17/18\n(Mid)", "L25", "L35\n(Last)"], fontsize=8.0)
+    ax_r.set_xlabel("Chỉ số tầng Decoder của Qwen2.5-VL-3B-Instruct (từ nông L0 đến sâu L35)", fontsize=8.6)
+    ax_r.axvline(17.5, color="#f59e0b", linestyle="--", alpha=0.45, linewidth=1.0)
+    ax_r.grid(axis="x", alpha=0.22)
+    ax_r.spines["top"].set_visible(False)
+    ax_r.spines["right"].set_visible(False)
+
+    from matplotlib.lines import Line2D
+    leg_elems = [
+        Line2D([0], [0], marker="o", color="w", markerfacecolor="#1f77b4", markersize=7.5, label="Tap chung / Text tap"),
+        Line2D([0], [0], marker="s", color="w", markerfacecolor="#2ca02c", markersize=7.5, label="Visual tap riêng (E2 Fixed-Mean)"),
+        Line2D([0], [0], marker="*", color="w", markerfacecolor="#f59e0b", markeredgecolor="#111827", markersize=11.0, label="IVSB Layer (Smatched L17 / Sparrow L18)"),
+    ]
+    ax_r.legend(handles=leg_elems, fontsize=7.5, loc="upper center", ncol=3, frameon=True)
+
+    fig.suptitle("Hồ sơ Kiến trúc, Chọn Tầng & Huấn luyện 7 Candidate Checkpoints (Tài liệu Chuyển giao)", fontsize=12.6, fontweight="bold")
+    fig.tight_layout()
+    _save_fig(fig, fig_dir / "F0_7ckpt_architecture_and_training")
+
+
 def _plot_f11_tree_matched_glance(
     models: list[dict[str, Any]], glance_data: dict[str, Any], fig_dir: Path
 ) -> None:
@@ -1497,16 +1773,63 @@ def _write_tables_and_report(
                     "peak_vram_gib": x["peak_vram_gib"],
                 })
     write_csv(tables_dir / "seven_ckpt_tree_matched_glance.csv", tm_rows)
+    profile_rows = [
+        {
+            "checkpoint": p["label"],
+            "short": p["short"],
+            "branch": p["branch"],
+            "architecture_class": p["arch_class"],
+            "draft_layers": p["draft_layers"],
+            "attention_heads": p["heads"],
+            "decode_topology": p["block_or_tree"],
+            "params_non_emb": p["params_non_emb"],
+            "params_total": p["params_total"],
+            "target_taps": p["target_taps"],
+            "ivsb_layer": p["ivsb_layer"] if p["ivsb_layer"] is not None else "N/A",
+            "conditioning": p["conditioning"],
+            "training_data": p["train_data"],
+            "training_recipe": p["train_recipe"],
+            "training_scale": p["step_or_epoch"],
+            "source_hf": p["source_hf"],
+            "local_path": p["local_path"],
+            "handover_note": p["handover_note"],
+        }
+        for p in CHECKPOINT_PROFILES
+    ]
+    write_csv(tables_dir / "seven_ckpt_profiles.csv", profile_rows)
 
     lines: list[str] = [
         "# Siêu tổng hợp đầy đủ đánh giá 7 candidate checkpoint (Block-Diffusion vs Tree-Draft & Tree-Matched GLANCE)",
         "",
-        "Tổng hợp toàn bộ **5 nhóm thực nghiệm chẩn đoán mặc định (`Native Default`: `1A`, `1A-FA`, `1B`, `2`, `3`)**, **3 chiều insight bổ sung** (`S1`, `S2`, `S3`) và **nhánh đối chiếu công bằng `TM · Tree-Matched (GLANCE N=30 / N=63)`** trên cùng target model **`Qwen/Qwen2.5-VL-3B-Instruct` (`bf16`)** cho **7 candidate checkpoint**:",
-        "- **5 checkpoint Block-Diffusion · `Native Default` (`block=16` tuyến tính, 05–07/12/2026):** Đã audit đủ **58/58 job chạy bù** (mỗi checkpoint **5.200 ca/cặp**, tổng **26.000 ca/cặp**). Trạng thái ghi **INCOMPLETE theo §8** do một số chuỗi từng mẫu/timer chi tiết và điểm `Ret10` Held-out đã bị lược khi compact `summary_only`.",
+        "Tài liệu bàn giao nghiên cứu tổng hợp toàn bộ **hồ sơ kiến trúc/huấn luyện (§2)**, **5 nhóm thực nghiệm chẩn đoán mặc định (`Native Default`: `1A`, `1A-FA`, `1B`, `2`, `3`)**, **3 chiều insight bổ sung (`S1`, `S2`, `S3`)** và **nhánh đối chiếu công bằng `TM · Tree-Matched (GLANCE N=30 / N=63)` (§10)** trên cùng target model **`Qwen/Qwen2.5-VL-3B-Instruct` (`bf16`)** cho **7 candidate checkpoint**:",
+        "- **5 checkpoint Block-Diffusion · `Native Default` (`block=16` / `block=7` tuyến tính, 05–07/12/2026):** Đã audit đủ **58/58 job chạy bù** (mỗi checkpoint **5.200 ca/cặp**, tổng **26.000 ca/cặp**). Trạng thái ghi **INCOMPLETE theo §8 template** do một số chuỗi từng mẫu/timer chi tiết và điểm `Ret10` Held-out đã bị lược khi compact `summary_only`.",
         "- **2 checkpoint Tree-Draft mới (`08–10/12/2026`):** `MSD-Qwen2.5VL-3B-d1` (`depth=5, top_k=10, max_nodes=59, rope=1d`) và `Sparrow-Qwen2.5-VL-3B` (`depth=3, top_k=8, max_nodes=30, IVSB layer 18`). Mỗi checkpoint có **5.400 ca/cặp** (tổng **10.800 ca/cặp**), chạy trọn bộ 5 nhóm + S1/S2/S3, đạt **COMPLETE (`0` ô thiếu)**.",
-        "- **4 checkpoint DFlash · `TM · Tree-Matched (GLANCE N=30 / N=63)` (`11–12/12/2026`, §9):** Chạy bổ sung **4 × 800 ca spec + 200 ca AR dùng chung = 3.400 lượt đo** trên Colab **`NVIDIA L4` (`vdflash_fa`)** qua đủ 4 mức `VDC-50` (`400 → 25K`) với `Full` & `Cut` (`DSpark Balanced` ghi `N/A` do dùng `markov_head`). Đạt **COMPLETE (`0` ô thiếu)**; tổng toàn kho siêu tổng hợp là **`40,200`** ca/cặp.",
+        "- **4 checkpoint DFlash · `TM · Tree-Matched (GLANCE N=30 / N=63)` (`11–12/12/2026`, §10):** Chạy bổ sung **4 × 800 ca spec + 200 ca AR dùng chung = 3.400 lượt đo** trên Colab **`NVIDIA L4` (`vdflash_fa`)** qua đủ 4 mức `VDC-50` (`400 → 25K`) với `Full` & `Cut` (`DSpark Balanced` ghi `N/A` do dùng `markov_head`). Đạt **COMPLETE (`0` ô thiếu)**; tổng toàn kho siêu tổng hợp là **`40,200`** ca/cặp.",
         "",
         "> **Quy ước phần cứng & đối chiếu:** `400` & `3K SDPA` và Held-out của 5 model cũ đo trên `NVIDIA RTX A4000`; `13K` & `25K` (`SDPA` & `vdflash_fa`) của 5 model cũ đo trên `NVIDIA GeForce RTX 3090` (riêng `DSpark 13K` trên `A4000`); `13K`, `25K` (`SDPA` & `vdflash_fa`) và Held-out của `MSD-d1` & `Sparrow-Paper` đo trên Colab `NVIDIA L4`; toàn bộ chiến dịch **`TM · GLANCE`** của 4 `DFlash` (`400`, `3K`, `13K`, `25K`, `vdflash_fa`) cũng đo trên **`NVIDIA L4`**. Hai nhãn **`Native Default`** (`block=16` tuyến tính) và **`Tree-Matched (GLANCE N=30 / N=63)`** luôn được tách riêng tường minh.",
+        "",
+        "## Mục lục (Điều hướng nhanh cho Researcher bàn giao)",
+        "",
+        '<div class="toc-wrap">',
+        "",
+        "| Phần | Mục | Nội dung chính | Hình / Bảng trọng tâm |",
+        "|---|---|---|---|",
+        "| **Phần I · Nền tảng & Hồ sơ** | [1. Thiết lập Thực nghiệm, Độ phủ & Nền Target AR Baseline](#1-thiết-lập-thực-nghiệm-độ-phủ--nền-target-ar-baseline) | Hợp đồng dữ liệu `VDC-50` (`400→25K`), 3 bộ Held-out, Selector & VRAM | Bảng 1 |",
+        "| | [2. Hồ sơ Kiến trúc & Quy trình Huấn luyện 7 Checkpoints](#2-hồ-sơ-kiến-trúc--quy-trình-huấn-luyện-7-candidate-checkpoints) | Cấu trúc drafter, layer taps, IVSB/Markov/Self-Distill, nguồn HF/local & lưu ý nạp | **`F0`** · Bảng 2.1 |",
+        "| | [3. Scorecard Tổng hợp C1–C5 (7 Checkpoints)](#3-scorecard-tổng-hợp-c1c5-7-checkpoints) | Bảng chấm điểm tổng quát 5 tiêu chí trên `Native Default` vs `Tree-Draft` | Bảng 3 |",
+        "| **Phần II · 5 Nhóm Chẩn đoán Chuẩn** | [4. Nhóm 1A · Visual Retention (SDPA, 400 → 25K)](#4-nhóm-1a--visual-retention-sdpa-400--25k--độ-sụp-đổ-context-dài) | Đường cong `Full → Cut`, `Ret75..Zero` và độ sụp đổ theo chiều dài context | `F1`, `F2` · Bảng 4.1 |",
+        "| | [5. Nhóm 1A-FA · Triển khai Thực tế (vdflash_fa vs sdpa)](#5-nhóm-1a-fa--triển-khai-thực-tế-vdflash_fa-vs-sdpa-13k--25k-latency--draft-kv) | `ESR ×`, `DSR ×`, phân rã `Prefill + Draft + Verify` và Draft KV Cache | `F3`, `F4` · Bảng 5.1, 5.2 |",
+        "| | [6. Nhóm 1B · VisualCut & Cơ chế Attention Sink](#6-nhóm-1b--visualcut--cơ-chế-attention-sink-400--25k) | `Full vs Zero vs Cut`, `Visual Mass %` và dịch chuyển attention về text | `F5` · Bảng 6.1 |",
+        "| | [7. Nhóm 2 · Fixed-Trajectory Replay (Full vs Cut)](#7-nhóm-2--fixed-trajectory-replay-full-vs-cut-400--25k) | `JSD (bit)`, `Top-1 đổi %`, `Hit@1` trên đúng quỹ đạo AR cố định | `F6` · Bảng 7 |",
+        "| | [8. Nhóm 3 · Khái quát hóa Held-out](#8-nhóm-3--khái-quát-hóa-held-out-videochair-vidhalluc-mvbench) | `VideoChair (100)`, `VidHalluc (100)`, `MVBench (500)`, parity & chất lượng | `F7`, `F8` · Bảng 8.1 |",
+        "| | [9. Insight Bổ sung (S1 · S2 · S3)](#9-insight-bổ-sung-s1--s2--s3--cơ-chế-theo-slot-tiến-trình-câu--vị-trí-rope) | Slot-1 Hazard, Survival @Slot-3, tiến trình 3 đoạn câu & tách Feature vs RoPE | `F9`, `F10` · Bảng 9 |",
+        "| **Phần III · Công bằng & Bàn giao** | [10. Nhánh Đối chiếu Công bằng · Tree-Matched (GLANCE N=30 / N=63)](#10-nhánh-đối-chiếu-công-bằng--tree-matched-glance-n30--n63-trên-cùng-nvidia-l4-vdflash_fa) | Chạy 4 `DFlash + GLANCE` trên cùng GPU `NVIDIA L4` (`vdflash_fa`) với `Sparrow/MSD` | **`F11`** · Bảng 10.1, 10.2 |",
+        "| | [11. Diễn giải Tổng hợp, Giới hạn & Khuyến nghị](#11-diễn-giải-tổng-hợp-giới-hạn--khuyến-nghị-lựa-chọn-checkpoint) | Ma trận chọn model theo kịch bản triển khai & các giới hạn nghiệm thu | Bảng 11 |",
+        "| | [12. Phụ lục Bảng CSV, Hình Vẽ & Nguồn Tái Lập](#12-phụ-lục-bảng-csv-hình-vẽ--nguồn-tái-lập) | Trọn bộ `11` CSV, `12` bộ hình 300 dpi, báo cáo lẻ & tài liệu nguồn | Links tái lập |",
+        "",
+        "</div>",
+        "",
+        '<div style="page-break-after: always;"></div>',
         "",
         "## 1. Thiết lập Thực nghiệm, Độ phủ & Nền Target AR Baseline",
         "",
@@ -1514,17 +1837,47 @@ def _write_tables_and_report(
         "",
         "| Hạng mục / Chế độ | Block-Diffusion (5 checkpoint) | Tree-Draft (2 checkpoint mới) | Ghi chú phương pháp |",
         "|---|---|---|---|",
-        "| Cơ chế draft (`1A / 1A-FA / 3`) | Sinh song song **block 16 token** mỗi vòng | **EAGLE-2 Tree Draft** (`_build_eagle2_tree`) + parallel tree verify | `MSD-d1`: `5×10 (max 59)`; `Sparrow-Paper`: `3×8 (max 30, IVSB L18)` |",
+        "| Cơ chế draft (`1A / 1A-FA / 3`) | Sinh song song **block 16 token** (`DSpark: block 7`) | **EAGLE-2 Tree Draft** (`_build_eagle2_tree`) + parallel tree verify | `MSD-d1`: `5×10 (max 59)`; `Sparrow-Paper`: `3×8 (max 30, IVSB L18)` |",
         "| Tổng số lượt/cặp đã audit | `5 × 5,200 = 26,000` (`58/58` job) + **`3,400` lượt `TM · GLANCE`** (`4 DFlash`) | `2 × 5,400 = 10,800` (`13` run thư mục mới) | Tổng cộng **`40,200`** ca/cặp trên 7 checkpoint |",
         "| Giữ visual tokens (`Selector`) | `temporal_spatial`: `Full`, `Ret75`, `Ret50`, `Ret25`, `Ret10`, `Cut (0)`, `Zero (v=0)` | Cùng selector `temporal_spatial` trên 7 chế độ chuẩn | `Zero` giữ nguyên vị trí/RoPE nhưng triệt feature visual = `0`; `Cut` xóa hẳn visual KV ở draft |",
         "| `1B · Attention` & `2 · Replay` | `1,200` ca attention + `200` cặp replay/model (cáp `128`/`256` token) | `1,200` ca attention (`layer 0`, `normalized_output_third`) + `200` cặp replay (`128` token) | Rollout tuyến tính dọc đúng quỹ đạo AR để giữ chung anchor & vị trí so sánh `Full` vs `Cut` |",
-        "| Peak VRAM ghi nhận (`13K → 25K`) | `RTX 3090 FA`: `12.32 GiB` (`13K`) → `13.99–14.94 GiB` (`25K`) | `NVIDIA L4 (SDPA & FA)`: `12.50 GiB` (`13K`) → `15.16 GiB` (`25K`) | `400 / 3K` trên `A4000`: `8.81 GiB` (`400`) → `9.52 GiB` (`3K`) ở Tree-Draft |",
+        "| Peak VRAM ghi nhận (`13K → 25K`) | `RTX 3090 FA`: `12.32 GiB` (`13K`) → `13.99–14.94 GiB` (`25K`); `L4 GLANCE 25K`: **`15.42 GiB`** | `NVIDIA L4 (SDPA & FA)`: `12.50 GiB` (`13K`) → `15.16 GiB` (`25K`) | `400 / 3K` trên `A4000`: `8.81 GiB` (`400`) → `9.52 GiB` (`3K`) ở Tree-Draft |",
         "",
-        "## 2. Scorecard Tổng hợp C1–C5 (7 Checkpoints)",
+        "## 2. Hồ sơ Kiến trúc & Quy trình Huấn luyện 7 Candidate Checkpoints",
+        "",
+        "Mọi checkpoint cùng ghép với một **Target Model cố định** là **`Qwen/Qwen2.5-VL-3B-Instruct`** (`36` tầng decoder, `hidden_size = 2,048`, `vocab_size = 151,936`, `tie_word_embeddings = True`, video `12` frames @ `200,704` pixels, `decord`). Điểm khác biệt cốt lõi quyết định hành vi ở ngữ cảnh dài nằm ở **(i) cách trích xuất & chiếu feature từ các tầng Target**, **(ii) số KV heads và chiều dài block/cây của Drafter**, và **(iii) chiến lược huấn luyện visual retention / IVSB / Self-Distillation**.",
+        "",
+        "![F0 · Sơ đồ Kiến trúc, Chọn tầng & Huấn luyện 7 Candidate Checkpoints](figures/F0_7ckpt_architecture_and_training.png)",
+        "",
+        "### 2.1. Bảng Thông số Kiến trúc, Dữ liệu Huấn luyện & Nguồn Lưu trữ",
+        "",
+        "| Checkpoint (`Key`) | Họ & Class | Cấu hình Drafter (`Layers · Heads · Params · Topo`) | Target Taps & Cơ chế Conditioning | Công thức & Quy mô Huấn luyện | Nguồn HF / Trọng số Local |",
+        "|---|---|---|---|---|---|",
+    ]
+
+    for p in CHECKPOINT_PROFILES:
+        rep_link = next(sp["report"] for sp in CHECKPOINTS if sp["key"] == p["key"])
+        lines.append(
+            f"| [{p['label']}]({rep_link}) | {p['branch']} · `{p['arch_class']}` | `{p['draft_layers']}L · {p['heads']} · {p['params_non_emb']}` · `{p['block_or_tree']}` | `{p['target_taps']}` — {p['conditioning']} | {p['train_data']} · {p['train_recipe']} (`{p['step_or_epoch']}`) | `{p['source_hf']}` (`{p['local_path']}`) |"
+        )
+
+    lines.extend([
+        "",
+        "### 2.2. Ghi chú Chuyển giao Từng Checkpoint cho Researcher Tiếp nhận",
+        "",
+        "1. **`DFlash Balanced` (`qwen25vl-3b-dflash-llava68k-h32-depth3-latest`, step `6375`):** Mô hình nền 3-layer GQA (`16Q/2KV`, `252.20M` params non-embedding, chia sẻ `embed_tokens` và `lm_head` đóng băng từ Target). Trích xuất đều 5 tầng `[1, 9, 17, 25, 33]` qua `fc` chung (`10,240 → 2,048`) và `RMSNorm`. Dùng làm **mốc đối chứng Gốc (`F0`)** cho toàn bộ nhánh Block-Diffusion.",
+        "2. **`DFlash Sparrow-E2` (`sparrow-e2-d3-step6372`):** Áp dụng thiết kế `conditioning_type = modality_specific` theo hướng Sparrow: nhánh text đọc 5 tầng sâu **`[26, 28, 30, 32, 34]`** qua `fc`, còn nhánh visual đọc 5 tầng giữa **`[13, 15, 17, 19, 21]`** qua **`fixed_mean`** (lấy trung bình cộng 5 tầng, `0` tham số thêm). **Lưu ý bàn giao:** khi eval phải trỏ đúng config `artifacts/sparrow-version2/configs/qwen2.5-vl-3b-sparrow-e2.json` và dùng model path/symlink đồng bộ revision `_commit_hash = None` với `checkpoint_io.py`.",
+        "3. **`DFlash Visual-10% Self-Distill` (`visual10-1593-b200-batch4-accumfix-latest`):** Khởi tạo trực tiếp từ `DFlash Balanced` (`step 6375`), rồi **post-train ngắn `148` steps** (`3` epochs trên `1,593` mẫu, `4×B200`) khi **ép giữ đúng `10%` visual tokens (`temporal_spatial`)** bằng mục tiêu **`dual` (`Target CE + 0.5 × KL` đối chiếu teacher Full-visual, `T=1.0`)**. Dù chỉ cập nhật `22/36` linear tensors, checkpoint này vượt `Full` gốc ở cả `Native Ret10` lẫn hầu hết cấu hình `GLANCE`.",
+        "4. **`DFlash Sparrow-Smatched` (`sparrow-smatched-depth3-step6372`):** Cùng kiến trúc 3-layer `[1, 9, 17, 25, 33]` (`252.20M` params, nạp `strict=True` dưới `configs/dflash_configs/balanced.json`), nhưng khi train bật **`dflash_sparrow=True`**, **`IVSB` tại layer `17`** (thay token thị giác bằng biểu diễn tầng giữa) và **`recursive_steps=1` (`weight=1.0`)**. Hệ quả cơ chế: nhánh `Full` trở nên nhạy nhiễu ở 25K (`1.752` Native / `2.660` G63), nhưng ngay khi `Cut` loại bỏ visual KV thì bứt phá lên **`τ = 3.386` (`ESR = 1.143×` ở `25K L4 G63`)**.",
+        "5. **`DSpark Balanced` (`dspark step 6372`):** Nâng cấp kiến trúc projector (`dspark`, `329.99M` params) với **`block_size = 7`**, **`Markov Head` (`rank = 256`, `vanilla`)** tạo phụ thuộc chuyển tiếp giữa các token liền kề trong block và **`Confidence Head` (`alpha = 1.0`)**. Train bằng schema cache riêng (`target_last_hidden_states`) gồm CE + L1 + Confidence loss. Do `Markov Head` phá giả định độc lập từng vị trí trong block, không gắn trực tiếp bộ dựng cây `GLANCE` (`TM = N/A`).",
+        "6. **`MSD-Qwen2.5VL-3B-d1` (`msd_d1`, 40 epochs):** Kiến trúc **`EAGLE-2` / `MSD` 1 tầng (`16Q / 2KV` GQA, `85.47M` params non-embedding / `396.63M` gồm `embed_tokens`)**, `rope_mode = 1d`, nối embedding token kế và `hidden_states[-1]` qua `fc([e_{t+1}; h_t])` (căn dịch `t+2`). Train theo **curriculum 40 epochs (`4,250` steps/epoch)**: `20` epoch đầu thuần text (`p_visual = 0`), `20` epoch sau tăng dần tỷ lệ visual. Suy luận dựng cây AR **`depth=5, top_k=10, max=59`** (`5` forward nối tiếp/vòng); Draft KV siêu nhỏ (`24.27 MiB Full → 0.17 MiB Cut`).",
+        "7. **`Sparrow-Qwen2.5-VL-3B` (`sparrow_3b`, P1 20 ep + P2 20 ep):** Dùng module upstream `cnets_sparrow.Model` **1 tầng MHA (`16Q / 16KV`, `92.81M` non-emb / `403.98M` total)** — số KV heads gấp **`8×` `MSD-d1`**, giải thích vì sao Draft KV ở `25K Full` phình tới **`194.13 MiB`** (`vs 24.27 MiB` của `MSD-d1`). Train **Phase 1** (`20` ep ShareGPT text, `lr=3e-5`, SmoothL1+softCE) → **Phase 2** (`20` ep LLaVA-68K, `lr=3e-6`, bật **IVSB layer 18** + **MTP 1 bước** + ViSpec noise `std=0.2`). Suy luận dựng cây **`depth=3, top_k=8, max=30`** + `VATA` (`Cut`).",
+        "",
+        "## 3. Scorecard Tổng hợp C1–C5 (7 Checkpoints)",
         "",
         "| Checkpoint | Nhánh | Kiến trúc | Trạng thái | C1 · Δτ_eff (Cut−Full) ở 25K | C2 · Replay 25K (JSD / Top-1 đổi / ΔHit@1) | C3 · Bền vững Full (13K/400 · 25K/400) | C4 · ESR FA cao nhất (GPU) | C5 · Held-out (ô điểm · Parity) |",
         "|---|---|---|---|---|---|---|---|---|",
-    ]
+    ])
 
     for m, sc in zip(models, score_rows):
         sp = m["spec"]
@@ -1537,13 +1890,13 @@ def _write_tables_and_report(
 
     lines.extend([
         "",
-        "## 3. Nhóm 1A · Visual Retention (`SDPA`, `400 → 25K`) & Độ sụp đổ Context Dài",
+        "## 4. Nhóm 1A · Visual Retention (`SDPA`, `400 → 25K`) & Độ sụp đổ Context Dài",
         "",
         "![F1 · Phản ứng Visual Cut & Đường cong Retention 25K](figures/F1_7ckpt_visual_cut_sweep.png)",
         "",
         "![F2 · Độ bền vững context dài Full & Ma trận 25K](figures/F2_7ckpt_long_context_collapse.png)",
         "",
-        "### 3.1. Bảng đối chiếu `Full → Cut` và `Ret75..Zero` qua 4 budget (`τ_effective`)",
+        "### 4.1. Bảng đối chiếu `Full → Cut` và `Ret75..Zero` qua 4 budget (`τ_effective`)",
         "",
         "| Checkpoint | 400 Full → Cut (Δτ) | 3K Full → Cut (Δτ) | 13K Full → Cut (Δτ) | 25K Full → Cut (Δτ) | 25K Ret75 / Ret50 / Ret25 | 25K Ret10 / Zero |",
         "|---|---|---|---|---|---|---|",
@@ -1571,13 +1924,13 @@ def _write_tables_and_report(
         "- **`Sparrow-Paper` (`Tree depth=3, IVSB L18`) giữ miễn nhiễm ở `400–3K`, rồi sụp mạnh ngoài vùng train (`13K–25K`):** Ở `400` (`3.424 → 3.421`, `Δ = -0.003`) và `3K` (`3.320 → 3.351`, `Δ = +0.032`), `IVSB` gần như cách ly hoàn toàn visual flood. Sang `13K` & `25K`, `Full` rơi xuống **`2.358`** và **`2.109`** (`0.616×`), nhưng chỉ cần **`Ret10` (`2,468` visual tokens)** đã khôi phục **`98%`** hiệu năng của `Cut` (`3.223` ở `13K`, **`3.164` vs `3.228`** ở `25K`).",
         "- **Nhóm Block-Diffusion (`DFlash` / `DSpark`) bền vững hơn ở `Full`:** `DFlash Balanced` (`25K/400 = 0.884×`) và `DFlash Visual-10%` (`0.859×`) giữ `τ_eff Full = 2.250` và `2.192` tại `25K`, đạt đỉnh nhẹ ở **`Ret10`** (`2.320` và `2.344`). `DFlash Sparrow-E2` rất cân bằng (`2.091 Full → 2.253 Ret10 / 2.245 Cut`). Ngược lại, `DFlash Sparrow-Smatched` phản ứng trung gian (`1.752 Full → 2.245 Cut`, `Δ = +0.493`), còn **`DSpark Balanced`** là checkpoint duy nhất mà `Cut` làm **giảm `τ_eff` ở cả 4 budget** (`Δ = -0.078` đến `-0.122`).",
         "",
-        "## 4. Nhóm 1A-FA · Triển khai Thực tế (`vdflash_fa` vs `sdpa`, `13K` & `25K`), Latency & Draft KV",
+        "## 5. Nhóm 1A-FA · Triển khai Thực tế (`vdflash_fa` vs `sdpa`, `13K` & `25K`), Latency & Draft KV",
         "",
         "![F3 · Speedup ESR 7 checkpoints qua SDPA và vdflash_fa](figures/F3_7ckpt_speedup_all_budgets.png)",
         "",
         "![F4 · Decode Speedup DSR, Draft KV Cache và Latency 25K FA](figures/F4_7ckpt_dsr_and_kv.png)",
         "",
-        "### 4.1. Bảng so sánh triển khai `vdflash_fa` (`13K` & `25K`) và Draft KV Cache",
+        "### 5.1. Bảng so sánh triển khai `vdflash_fa` (`13K` & `25K`) và Draft KV Cache",
         "",
         "| Checkpoint (GPU) | 13K Full (τ / ESR / DSR) | 13K Ret10 (τ / ESR / DSR) | 13K Cut (τ / ESR / DSR) | 25K Full (τ / ESR / DSR) | 25K Ret10 (τ / ESR / DSR) | 25K Cut (τ / ESR / DSR) | Draft KV 25K (`Full → Ret10 → Cut` MiB) |",
         "|---|---|---|---|---|---|---|---|",
@@ -1600,7 +1953,7 @@ def _write_tables_and_report(
 
     lines.extend([
         "",
-        "### 4.2. Phân rã Latency `AR vs Spec` (`vdflash_fa` vs `sdpa` tại `25K`) & Áp lực VRAM",
+        "### 5.2. Phân rã Latency `AR vs Spec` (`vdflash_fa` vs `sdpa` tại `25K`) & Áp lực VRAM",
         "",
         "| Checkpoint (GPU 25K) | `25K SDPA` Cut (`ESR / DSR`) | `25K FA` Full: `AR / Spec` (s) [`Prefill + Draft + Verify`] | `25K FA` Cut: `AR / Spec` (s) [`Prefill + Draft + Verify`] | Peak VRAM 25K FA (GiB) |",
         "|---|---|---|---|---|",
@@ -1625,11 +1978,11 @@ def _write_tables_and_report(
         "- **`vdflash_fa` đảo chiều từ chậm sang tăng tốc ở context dài cho cả Tree-Draft lẫn DFlash:** Trên `NVIDIA L4`, `MSD-d1 Cut` từ `0.930×` (`SDPA`) tăng lên **`1.069×`** (`FA`, `DSR = 1.306×`) ở `25K` nhờ `Verify` giảm gần một nửa (`5.11s → 2.73s`) và `Draft` chỉ còn `1.50s` (so với `4.24s` ở `Full FA`). `Sparrow-Paper Cut/Ret10` đạt **`1.168×`** (`13K`, `DSR = 1.507×`) và **`1.104× / 1.101×`** (`25K`, `DSR = 1.522×`), dù `Full 25K` vẫn chậm hơn AR (`0.962×`).",
         "- **Chi phí Draft KV Cache của `Sparrow-Paper` cao gấp `8× MSD-d1` và `2.7× DFlash` ở `Full`:** Tại `25K Full`, `Sparrow-Paper` tốn **`194.13 MiB`** (`105.73 MiB` ở `13K`), so với `72.84 MiB` (`DFlash`) và **`24.27 MiB`** (`MSD-d1`). Dùng **`Ret10`** giảm Draft KV của `Sparrow-Paper` **9.4×** (`→ 20.61 MiB`) mà gần như giữ nguyên speedup (`1.101×` vs `1.104×`); dùng **`Cut`** giảm **146×** (`→ 1.33 MiB`).",
         "",
-        "## 5. Nhóm 1B · VisualCut & Cơ chế Attention Sink (`400 → 25K`)",
+        "## 6. Nhóm 1B · VisualCut & Cơ chế Attention Sink (`400 → 25K`)",
         "",
         "![F5 · Attention Sink & Phân rã vùng Attention tại 25K](figures/F5_7ckpt_attention_sinks.png)",
         "",
-        "### 5.1. Sinh tự do `Full vs Zero vs Cut` trên VDC (`τ_effective`) & Chuyển dịch Attention tại `400 → 25K`",
+        "### 6.1. Sinh tự do `Full vs Zero vs Cut` trên VDC (`τ_effective`) & Chuyển dịch Attention tại `400 → 25K`",
         "",
         "| Checkpoint | `400` `τ_eff` (`Full / Zero / Cut`) | `25K` `τ_eff` (`Full / Zero / Cut`) | `Visual Mass` `400 → 3K → 13K → 25K Full` (%) | `25K` `Visual Mass` (`Full vs Zero`) | `25K` `Gen Target` (`Full → Cut`) | `25K` `Curr Draft` (`Full → Cut`) |",
         "|---|---|---|---|---|---|---|",
@@ -1654,7 +2007,7 @@ def _write_tables_and_report(
         "2. **`Sparrow-Paper` (`IVSB L18`) phân pha theo ngưỡng độ dài & lộ hiệu ứng vị trí ở `Zero`:** Tại `400` (`0.5%`) và `3K` (`9.8%`), `IVSB` nén `Visual Mass` gần như bằng 0. Nhưng ở `13K` (`57.1%`) và `25K` (`71.8%`), `Visual Mass` vượt ngưỡng, và đáng chú ý nhất là ở **`25K Zero`** (giá trị visual = `0`), `Sparrow-Paper` vẫn rót tới **`73.0%`** attention mass vào các vị trí visual rỗng đó! Hệ quả: `25K Zero` chỉ đạt `τ_eff = 2.454`, kém xa `Cut = 3.228` (nơi mass được giải phóng về `generated_target = 32.9%` và `current_draft = 38.3%`).",
         "3. **Nhóm `DFlash` kháng ngập tốt hơn:** `DFlash Sparrow-E2` giữ `Visual Mass 25K Full` thấp nhất nhóm DFlash (**`39.0%`**, `Zero = 23.7%`), tiếp theo là `DFlash Balanced` (`45.0%`), trong khi `DFlash Sparrow-Smatched` để lọt tới `53.7%` (giải thích đúng `Δτ = +0.493`).",
         "",
-        "## 6. Nhóm 2 · Fixed-Trajectory Replay (`Full vs Cut`, `400 → 25K`)",
+        "## 7. Nhóm 2 · Fixed-Trajectory Replay (`Full vs Cut`, `400 → 25K`)",
         "",
         "![F6 · Replay Fixed-Trajectory Full vs Cut](figures/F6_7ckpt_replay_mechanics.png)",
         "",
@@ -1682,13 +2035,13 @@ def _write_tables_and_report(
         "- **`Sparrow-Paper` chứng minh hiện tượng chuyển pha (`400/3K` vs `13K/25K`) ở cấp độ logit:** Ở `400` (`JSD = 0.0026 bit`, `Top-1 đổi 3.5%`) và `3K` (`0.0282 bit`, `13.7%`), phân phối `Full` và `Cut` gần như đồng nhất (`Hit@1 Full = 64.8%` / `60.5%`). Đến `13K–25K`, `JSD` vọt lên `0.4688` → **`0.6062 bit`** (`67.7% Top-1 đổi`) và `Hit@1 Full` rơi về `27.4%` (`ΔHit@1 = +31.68 pp`).",
         "- **Trường hợp `DSpark Balanced`:** Tuy `JSD = 0.3724 bit` (`54.0% Top-1 đổi`) ở `25K`, **`Cut` lại làm giảm `Hit@1` (`23.4% → 21.6%`, `-1.77 pp`)** xuyên suốt cả 4 budget (`-1.11` đến `-2.33 pp`), khớp nhất quán với `1A` và `3`.",
         "",
-        "## 7. Nhóm 3 · Khái quát hóa Held-out (`VideoChair`, `VidHalluc`, `MVBench`)",
+        "## 8. Nhóm 3 · Khái quát hóa Held-out (`VideoChair`, `VidHalluc`, `MVBench`)",
         "",
         "![F7 · Held-out τ_effective và Speedup ESR trên 7 checkpoints](figures/F7_7ckpt_heldout_tau_speed.png)",
         "",
         "![F8 · Held-out DSR, Parity và Sai khác Chất lượng](figures/F8_7ckpt_heldout_quality_parity.png)",
         "",
-        "### 7.1. Tổng hợp `τ_effective`, `ESR ×`, `DSR ×`, `Parity %` & Điểm chất lượng theo Benchmark",
+        "### 8.1. Tổng hợp `τ_effective`, `ESR ×`, `DSR ×`, `Parity %` & Điểm chất lượng theo Benchmark",
         "",
         "| Checkpoint (GPU) | VideoChair `τ_eff` (F / R10 / C) | VideoChair `ESR · DSR · Parity · ΔRecall / ΔROUGE-L` | VidHalluc `τ_eff` (F / R10 / C) | VidHalluc `ESR · DSR · Parity · ΔAcc` | MVBench `τ_eff` (F / R10 / C) | MVBench `ESR · DSR · Parity · ΔAcc` |",
         "|---|---|---|---|---|---|---|",
@@ -1728,7 +2081,7 @@ def _write_tables_and_report(
         "- **Bảo toàn chất lượng (Output Contract):** Trên `MVBench` (`500` mẫu trắc nghiệm ngắn), cả **7/7 checkpoint** đạt **100% greedy token parity** (`ΔAccuracy = 0.000` ở mọi mô hình có điểm). Trên `VidHalluc` (`100` mẫu yes/no), tất cả đạt **91–94% parity** với **`ΔAccuracy = 0.000`** tuyệt đối (`AR = 80.0–81.0%`). Trên `VideoChair` (`128` token), khác biệt tie-break BF16 khiến token parity `18–31%`, nhưng chất lượng giữ nguyên (`Δgt_object_recall` trong khoảng `-0.004` đến `+0.0015`; `ΔROUGE-L` trong khoảng `-0.002` đến `+0.003`).",
         "- **Tree-Draft bứt tốc mạnh trên tác vụ sinh tự do VideoChair (`1.54×–1.79×`) & VidHalluc (`1.11×–1.18×`):** Tại ~`1,596` visual tokens của VideoChair, `Sparrow-Paper` chưa bị quá tải ngữ cảnh nên đạt **`τ_eff = 3.37–3.38`**, `ESR = 1.79×` (`DSR = 2.03–2.04×`) đều cả `Full / Ret10 / Cut`. `MSD-d1` khi bật `Ret10 / Cut` nâng `τ_eff` từ `2.465` lên **`3.590 / 3.654`** (`ESR` từ `1.12×` lên **`1.54×–1.55×`** trên `L4`), và trên `VidHalluc Cut` đạt đỉnh **`τ_eff = 4.228`** (`ESR = 1.11×`). Trên `MVBench` (`~4` token trả lời), overhead draft khiến mọi model đều quanh **`0.97×–1.02×`**.",
         "",
-        "## 8. Insight Bổ sung (`S1 · S2 · S3`) — Cơ chế Theo Slot, Tiến trình Câu & Vị trí RoPE",
+        "## 9. Insight Bổ sung (`S1 · S2 · S3`) — Cơ chế Theo Slot, Tiến trình Câu & Vị trí RoPE",
         "",
         "![F9 · Insight S1: Rủi ro trượt tại Slot 1 và Prefix Survival 25K](figures/F9_7ckpt_s1_slot_survival.png)",
         "",
@@ -1769,13 +2122,13 @@ def _write_tables_and_report(
         "2. **`S2 · Tiến trình đầu ra 3 phần (Đầu / Giữa / Cuối)`:** Nhóm `DFlash Balanced` giữ độ dài chấp nhận giảm nhẹ dần về cuối câu (`2.29 → 2.20 → 2.19`, `0-accept` tăng từ `31.0% → 35.8%`). Ngược lại, `MSD-d1 Full 25K` bị đánh sập **đồng đều suốt toàn bộ câu trả lời** (`1.56 / 1.55 / 1.53`, `54.5% / 53.7% / 54.2%` vòng không nhận nổi token nào), chứng minh lỗi đến từ context visual nền dài chứ không chỉ tích tụ cuối chuỗi. Khi `Cut`, `0-accept` ở `MSD-d1` giảm xuống `7.5%–9.1%` và ở `Sparrow-Paper` xuống `5.8%–9.1%` (trọn nhánh depth 3 đạt `51.7%–57.7%`).",
         "3. **`S3 · Bóc tách Visual Feature vs Visual Position (`Full → Zero → Cut`)`:** Trên `MSD-d1 25K`, **`Δ(Zero − Full) = +1.184`** chiếm `65.7%` tổng cứu vãn (`+1.803`), phần **`+0.619` còn lại** đến từ `Cut − Zero` (xóa bỏ 24,679 key rỗng). Trái lại, trên **`Sparrow-Paper 25K`**, **`Δ(Cut − Zero) = +0.774`** lại áp đảo **`Δ(Zero − Full) = +0.345`** (`69%` mức hồi phục đến từ việc xóa visual key/RoPE khỏi KV cache!), khớp tuyệt đối với kết quả `Group 1B` rằng `Sparrow-Paper Zero` vẫn giữ `73.0%` mass trên visual keys rỗng. Đối chiếu theo chuẩn §8 của chiến dịch cũ: bản báo cáo `S3 Text-State` trước đây bị tắt/chưa kích hoạt đầy đủ ở 5 checkpoint cũ, và bảng trên bổ sung phép tách `Zero vs Cut` thống nhất cho cả 7 checkpoint.",
         "",
-        "## 9. Nhánh Đối chiếu Công bằng · `Tree-Matched (GLANCE N=30 / N=63)` trên cùng `NVIDIA L4` (`vdflash_fa`)",
+        "## 10. Nhánh Đối chiếu Công bằng · `Tree-Matched (GLANCE N=30 / N=63)` trên cùng `NVIDIA L4` (`vdflash_fa`)",
         "",
         "Để loại bỏ sai lệch do `Block-Diffusion` mặc định chỉ verify tuyến tính 16 token (`Native Default`), nhánh **`TM · Tree-Matched`** gắn trực tiếp bộ dựng cây `GLANCE` (`N=30` khớp `Sparrow-Paper max=30`, `N=63` đối chiếu `MSD-d1 max=59`) lên **cùng phân phối nháp 1-lượt (`1-pass`) của 4 checkpoint `DFlash`** và đo trên **chính GPU Colab `NVIDIA L4` (`vdflash_fa`)** (`3,200 ca spec + 200 AR`, Peak VRAM `15.42 GiB`; `DSpark` ghi `N/A`).",
         "",
         "![F11 · Đối chiếu công bằng Tree-Matched GLANCE N=30 và N=63 trên NVIDIA L4](figures/F11_7ckpt_tree_matched_glance.png)",
         "",
-        "### 9.1. Độ dài chấp nhận hiệu dụng `τ_effective` qua 4 budget: `GLANCE N=30` vs `Sparrow` & `GLANCE N=63` vs `MSD-d1`",
+        "### 10.1. Độ dài chấp nhận hiệu dụng `τ_effective` qua 4 budget: `GLANCE N=30` vs `Sparrow` & `GLANCE N=63` vs `MSD-d1`",
         "",
         "| Checkpoint & Cấu hình | Nhãn / Cây | `400` Full → Cut (`Δτ`) | `3K` Full → Cut (`Δτ`) | `13K` Full → Cut (`Δτ`) | `25K` Full → Cut (`Δτ [CI 95%]`) | `25K/400` Full |",
         "|---|---|---|---|---|---|---|",
@@ -1817,7 +2170,7 @@ def _write_tables_and_report(
 
     lines.extend([
         "",
-        "### 9.2. Đối chiếu tốc độ & độ trễ thực tế trên **cùng GPU `NVIDIA L4` (`vdflash_fa`, `13K` & `25K`)**",
+        "### 10.2. Đối chiếu tốc độ & độ trễ thực tế trên **cùng GPU `NVIDIA L4` (`vdflash_fa`, `13K` & `25K`)**",
         "",
         "| Checkpoint & Cây (`L4 vdflash_fa`) | `13K` Full (`τ / ESR / DSR`) | `13K` Cut (`τ / ESR / DSR`) | `25K` Full (`τ / ESR / DSR`) | `25K` Cut (`τ / ESR / DSR`) | `25K` Decode `Draft + Verify` (`Full` / `Cut`) | `25K` Slot-1 Hazard (`F → C`) | Draft KV 25K (`F → C` MiB) |",
         "|---|---|---|---|---|---|---|---|",
@@ -1866,7 +2219,7 @@ def _write_tables_and_report(
         "3. **`GLANCE` cắt giảm rủi ro trượt Slot-1 của `DFlash` xuống ~4–5× và bắt kịp độ dài chấp nhận Tree-Draft:** Ở bản tuyến tính `block=16`, `DFlash` trượt ngay ở slot đầu tới `33.8%–49.2%` số vòng (`τ_eff ~1.75–2.25`). Khi đổi verify thành `GLANCE N=63`, `Slot-1 Hazard` rơi xuống còn **`6.4%–9.6%`** (ngang `Sparrow-Paper Cut 7.5%` và `MSD-d1 Cut 8.2%`), đẩy `τ_eff` ở `400` lên tới **`3.876`** (`V10 Full G63`, `DSR = 2.006×`, `ESR = 1.933×`).",
         "4. **Bảo toàn ưu thế `Full`-context cho `DFlash Balanced` & `Visual-10% Self-Distill`:** Khác với `MSD-d1 Full` (`25K = 1.555`, `0.809×`) và `Sparrow Full` (`2.123`, `0.962×`), **`DFlash V10 Full G63`** và **`DFlash Bal Full G63`** vẫn giữ **`τ_eff = 3.334`** và **`3.303`** tại `25K` (**`ESR = 1.135×`**, `DSR = 1.729× / 1.722×`, độ bền `25K/400 = 0.860× / 0.865×`). Ngược lại, `Smatched` & `E2` giữ đúng quy luật tái sinh mạnh khi `Cut` (`Smatched G63`: `2.660 → 3.386`, **`Δτ = +0.715`**; `E2 G63`: `3.169 → 3.364`, **`Δτ = +0.202`**).",
         "",
-        "## 10. Diễn giải Tổng hợp, Giới hạn & Khuyến nghị Lựa chọn Checkpoint",
+        "## 11. Diễn giải Tổng hợp, Giới hạn & Khuyến nghị Lựa chọn Checkpoint",
         "",
         "| Kịch bản triển khai thực tế | Checkpoint & Chế độ khuyên dùng | Hiệu năng kỳ vọng (từ số thực đo) | Rủi ro cần tránh |",
         "|---|---|---|---|",
@@ -1877,16 +2230,16 @@ def _write_tables_and_report(
         "| **Giảm VRAM Draft KV tối đa mà vẫn đạt speedup** | **`MSD-d1 Cut`** (`0.17 MiB`) hoặc **`DFlash Smatched/E2 Cut + G63`** (`0.54 MiB`) | `DFlash Smatched Cut G63` đạt **`1.227× / 1.143×`** (`L4`, `0.54 MiB`); `MSD Cut` đạt `1.109× / 1.069×` (`0.17 MiB`) | Cẩn trọng nếu tác vụ đòi hỏi nhận diện chi tiết visual fine-grained trong `Cut` |",
         "",
         "**Giới hạn thực nghiệm & trạng thái nghiệm thu:**",
-        "1. **Khác biệt GPU giữa các cohort (`A4000` vs `RTX 3090` vs `Colab L4`):** Không so sánh trực tiếp `ESR`/`DSR` tuyệt đối giữa `3090` (`Native DFlash`) và `L4` (`MSD-d1`/`Sparrow-Paper`). Phép so sánh tốc độ công bằng nhất hiện nằm tại **§9 (`NVIDIA L4`, `vdflash_fa`)**, nơi cả 4 `DFlash + GLANCE` và 2 model `Tree-Draft` chạy trên cùng dòng GPU & backend.",
+        "1. **Khác biệt GPU giữa các cohort (`A4000` vs `RTX 3090` vs `Colab L4`):** Không so sánh trực tiếp `ESR`/`DSR` tuyệt đối giữa `3090` (`Native DFlash`) và `L4` (`MSD-d1`/`Sparrow-Paper`). Phép so sánh tốc độ công bằng nhất hiện nằm tại **§10 (`NVIDIA L4`, `vdflash_fa`)**, nơi cả 4 `DFlash + GLANCE` và 2 model `Tree-Draft` chạy trên cùng dòng GPU & backend.",
         "2. **Trạng thái `INCOMPLETE §8` của 5 bộ `Native Default` cũ vs `COMPLETE` của `Tree-Draft` & `TM · GLANCE`:** 5 checkpoint cũ ở cấu hình `Native Default` đã chạy đủ `58/58` job (`26,000` ca/cặp), nhưng bị compact `summary_only` khiến 1 phần CI bổ sung, breakdown timer ở 1 số ô `FA`, `normalized_output_third` của `DSpark` và điểm chất lượng `Ret10` Held-out vẫn để `N/D`. Ngược lại, bộ `MSD-d1` + `Sparrow-Paper` (`10,800`) và nhánh bổ sung `TM · GLANCE` 4 `DFlash` (`3,400`) giữ nguyên toàn bộ trace từng mẫu và đạt **COMPLETE**. Nhánh `TM · GLANCE` mới mở cho `VDC-50` (`Full` & `Cut`), chưa mở rộng sang `Held-out` hoặc `Ret10` với `GLANCE`.",
         "",
-        "## 11. Phụ lục Bảng CSV, Hình Vẽ & Nguồn Tái Lập",
+        "## 12. Phụ lục Bảng CSV, Hình Vẽ & Nguồn Tái Lập",
         "",
-        "- **10 bảng CSV tổng hợp (`tables/`):**",
-        "  - [Scorecard C1–C5](tables/seven_ckpt_scorecard.csv) · [Sweep SDPA 1A](tables/seven_ckpt_sweep_sdpa.csv) · [Deployment FA 1A-FA](tables/seven_ckpt_deployment_fa.csv)",
+        "- **11 bảng CSV tổng hợp (`tables/`):**",
+        "  - [Hồ sơ Kiến trúc & Huấn luyện 7 Checkpoints](tables/seven_ckpt_profiles.csv) · [Scorecard C1–C5](tables/seven_ckpt_scorecard.csv) · [Sweep SDPA 1A](tables/seven_ckpt_sweep_sdpa.csv) · [Deployment FA 1A-FA](tables/seven_ckpt_deployment_fa.csv)",
         "  - [Attention 1B](tables/seven_ckpt_attention_summary.csv) · [Replay 2](tables/seven_ckpt_replay_summary.csv) · [Held-out 3](tables/seven_ckpt_heldout_summary.csv)",
         "  - [S1 Slot Survival 25K](tables/seven_ckpt_s1_slots_25k.csv) · [S2 Output Thirds 25K](tables/seven_ckpt_s2_thirds_25k.csv) · [S3 Zero vs Cut](tables/seven_ckpt_s3_zero_cut_25k.csv) · [Tree-Matched GLANCE (4 DFlash vs Sparrow/MSD)](tables/seven_ckpt_tree_matched_glance.csv)",
-        "- **11 bộ hình 300 dpi (PNG + PDF, `figures/`):** `F1` (Cut & Sweep) · `F2` (Long-context & Matrix) · `F3` (ESR Speedup) · `F4` (DSR, KV & Latency) · `F5` (1B Attention Sinks) · `F6` (2 Replay JSD/Top-1/Hit@1) · `F7` (3 Held-out τ & ESR) · `F8` (3 Held-out DSR/Parity/Quality) · `F9` (S1 Slot Hazard & Survival) · `F10` (S2 Output Thirds & S3 Zero/Cut) · **`F11` (`Tree-Matched GLANCE N=30/N=63` trên `L4`)**.",
+        "- **12 bộ hình 300 dpi (PNG + PDF, `figures/`):** **`F0` (Hồ sơ Kiến trúc & Huấn luyện 7 Checkpoints)** · `F1` (Cut & Sweep) · `F2` (Long-context & Matrix) · `F3` (ESR Speedup) · `F4` (DSR, KV & Latency) · `F5` (1B Attention Sinks) · `F6` (2 Replay JSD/Top-1/Hit@1) · `F7` (3 Held-out τ & ESR) · `F8` (3 Held-out DSR/Parity/Quality) · `F9` (S1 Slot Hazard & Survival) · `F10` (S2 Output Thirds & S3 Zero/Cut) · **`F11` (`Tree-Matched GLANCE N=30/N=63` trên `L4`)**.",
         "- **Báo cáo chi tiết từng checkpoint:**",
         "  - Block-Diffusion (`58/58` job audited, `INCOMPLETE §8`): [DFlash Balanced](DFlash_Balanced/bao_cao.md) · [DFlash Sparrow-E2](DFlash_Sparrow_E2/bao_cao.md) · [DFlash Visual-10% Self-Distill](DFlash_Visual10_Self_Distill/bao_cao.md) · [DFlash Sparrow-Smatched](DFlash_Sparrow_Smatched/bao_cao.md) · [DSpark Balanced](DSpark_Balanced/bao_cao.md)",
         "  - Tree-Draft (`COMPLETE`): [MSD-Qwen2.5VL-3B-d1](../Baocao_MSD_d1_3B_20261208/bao_cao.md) · [Sparrow-Qwen2.5-VL-3B](../Baocao_Sparrow_Paper_3B_20261208/bao_cao.md)",
@@ -2009,6 +2362,14 @@ def export_super_report_pdf(md_path: Path, pdf_path: Path) -> None:
   tbody tr:nth-child(even) {{
     background: #f8fafc;
   }}
+  .toc-wrap table {{
+    margin: 3px 0 4px 0;
+    font-size: 7.0pt;
+    line-height: 1.18;
+  }}
+  .toc-wrap th, .toc-wrap td {{
+    padding: 2.0px 4.5px;
+  }}
   img {{
     display: block;
     max-width: 100%;
@@ -2061,6 +2422,7 @@ def main() -> None:
     ]
     glance_data = _load_dflash_glance_tree()
 
+    _plot_f0_architecture_and_training(fig_dir)
     _plot_f1_cut_and_sweep(models, fig_dir)
     _plot_f2_long_context(models, fig_dir)
     _plot_f3_speedup_all_budgets(models, fig_dir)
@@ -2075,7 +2437,7 @@ def main() -> None:
     _write_tables_and_report(models, glance_data, tables_dir)
     pdf_out = PACK / "Bao_cao_sieu_tong_hop_7_checkpoints.pdf"
     export_super_report_pdf(PACK / "README.md", pdf_out)
-    print(f"Built full 7-checkpoint super-report at {PACK / 'README.md'} and {pdf_out} with 11 figure pairs and 10 CSV tables.")
+    print(f"Built full 7-checkpoint super-report at {PACK / 'README.md'} and {pdf_out} with 12 figure pairs and 11 CSV tables.")
 
 
 if __name__ == "__main__":
