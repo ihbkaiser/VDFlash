@@ -359,7 +359,22 @@ def _attn_metric(row: dict[str, Any], flat_key: str, region: str, field: str) ->
 
 
 def _plot_f3(title: str, attn_rows: list[dict[str, Any]], dest: Path) -> None:
-    fig, axes = plt.subplots(1, 3, figsize=(13, 4.2))
+    layer_ids = sorted(
+        {
+            int(k)
+            for r in attn_rows
+            for k in (r.get("by_layer") or {}).keys()
+        }
+    )
+    multi_layer = len(layer_ids) > 1
+    if multi_layer:
+        fig, all_axes = plt.subplots(2, 3, figsize=(13.5, 7.6))
+        top_axes = all_axes[0]
+        bot_axes = all_axes[1]
+    else:
+        fig, top_axes = plt.subplots(1, 3, figsize=(13, 4.2))
+        bot_axes = None
+
     conds = [("full", "Full"), ("zero", "Zero"), ("cut", "Cut"), ("retained_75", "Ret75"), ("retained_50", "Ret50"), ("retained_25", "Ret25")]
     xs = list(range(len(BUDGETS)))
     for cond_key, label in conds:
@@ -375,14 +390,64 @@ def _plot_f3(title: str, attn_rows: list[dict[str, Any]], dest: Path) -> None:
                 vd_y.append(float(np.mean(vd_vals)) if vd_vals else 0.0)
                 gt_y.append(float(np.mean(gt_vals)) if gt_vals else 0.0)
         if vm_x:
-            axes[0].plot(vm_x, vm_y, "o-", label=label, color=COLORS[label])
-            axes[1].plot(vm_x, vd_y, "o-", label=label, color=COLORS[label])
-            axes[2].plot(vm_x, gt_y, "o-", label=label, color=COLORS[label])
-    for ax, stitle in zip(axes, ("Visual mass", "Visual density / key", "Generated target mass")):
+            top_axes[0].plot(vm_x, vm_y, "o-", label=label, color=COLORS[label])
+            top_axes[1].plot(vm_x, vd_y, "o-", label=label, color=COLORS[label])
+            top_axes[2].plot(vm_x, gt_y, "o-", label=label, color=COLORS[label])
+    for ax, stitle in zip(top_axes, ("Visual mass", "Visual density / key", "Generated target mass")):
         ax.set_xticks(xs, ["400", "3K", "13K", "25K"])
         ax.set_title(stitle)
         ax.grid(alpha=0.25)
-    axes[0].legend(frameon=False, ncol=2, fontsize=8)
+    top_axes[0].legend(frameon=False, ncol=2, fontsize=8)
+
+    if bot_axes is not None:
+        regions = [
+            ("visual", "Visual"),
+            ("question_text", "Question"),
+            ("generated_target_hidden", "GenTarget"),
+            ("current_draft_query", "CurQuery"),
+        ]
+        avail_b = sorted({int(r["target_visual_tokens"]) for r in attn_rows})
+        long_b = avail_b[-1] if avail_b else 25000
+        for ax, cond_key, clbl in ((bot_axes[0], "full", "Full"), (bot_axes[1], "cut", "Cut")):
+            sub = [r for r in attn_rows if int(r["target_visual_tokens"]) == long_b and r["visual_condition"] == cond_key and r.get("by_layer")]
+            mat = np.zeros((len(layer_ids), len(regions)), dtype=float)
+            for li, lid in enumerate(layer_ids):
+                for ri, (rkey, _) in enumerate(regions):
+                    vals = [
+                        float((((r["by_layer"].get(str(lid)) or {}).get("overall_regions") or {}).get(rkey) or {}).get("mass"))
+                        for r in sub
+                        if (((r["by_layer"].get(str(lid)) or {}).get("overall_regions") or {}).get(rkey) or {}).get("mass") is not None
+                    ]
+                    mat[li, ri] = float(np.mean(vals)) if vals else 0.0
+            im = ax.imshow(mat, aspect="auto", vmin=0.0, vmax=max(0.5, float(mat.max())), cmap="Blues")
+            ax.set_xticks(range(len(regions)), [lbl for _, lbl in regions], fontsize=8)
+            ax.set_yticks(range(len(layer_ids)), [f"L{lid}" for lid in layer_ids], fontsize=8)
+            ax.set_title(f"{clbl} ({long_b:,}) · Layer × Region")
+            for li in range(len(layer_ids)):
+                for ri in range(len(regions)):
+                    ax.text(ri, li, f"{mat[li, ri]:.2f}", ha="center", va="center", fontsize=7, color=("white" if mat[li, ri] > 0.35 else "black"))
+            fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+
+        short_b = avail_b[0] if avail_b else 400
+        for b_val, ls in ((short_b, "--"), (long_b, "-")):
+            for cond_key, clbl in (("full", "Full"), ("zero", "Zero")):
+                sub = [r for r in attn_rows if int(r["target_visual_tokens"]) == b_val and r["visual_condition"] == cond_key and r.get("by_layer")]
+                if not sub:
+                    continue
+                ys = []
+                for lid in layer_ids:
+                    vals = [
+                        float((((r["by_layer"].get(str(lid)) or {}).get("overall_regions") or {}).get("visual") or {}).get("mass"))
+                        for r in sub
+                        if (((r["by_layer"].get(str(lid)) or {}).get("overall_regions") or {}).get("visual") or {}).get("mass") is not None
+                    ]
+                    ys.append(float(np.mean(vals)) if vals else 0.0)
+                bot_axes[2].plot(layer_ids, ys, f"o{ls}", label=f"{clbl} {b_val}", color=COLORS[clbl])
+        bot_axes[2].set_xticks(layer_ids, [f"L{lid}" for lid in layer_ids])
+        bot_axes[2].set_title("Visual mass across layers")
+        bot_axes[2].legend(frameon=False, fontsize=8)
+        bot_axes[2].grid(alpha=0.25)
+
     fig.suptitle(f"{title} · F3 Attention distribution", fontweight="bold")
     fig.tight_layout()
     _save_fig(fig, dest)

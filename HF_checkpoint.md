@@ -1,4 +1,3 @@
-
 # Hugging Face Checkpoints & Repositories
 
 Tổng hợp các repository và checkpoint trên Hugging Face phục vụ các thực nghiệm DFlash và MSD (Multi-modal Speculative Decoding) trên mô hình nền tảng Qwen2.5-VL / Qwen2-VL.
@@ -156,4 +155,3 @@ Tổng hợp các repository và checkpoint trên Hugging Face phục vụ các 
 ## HF Authentication
 
 Use the local Hugging Face CLI credential; do not store token values in this file.
-

@@ -34,7 +34,7 @@ for _path in (WORKSPACE_ROOT, SPECFORGE_ROOT, SPARROW_ROOT):
         sys.path.insert(0, str(_path))
 
 from specforge.algorithms.common.dflash_self_distill import build_visual_context_keep_mask
-from specforge.modeling.draft.msd import MSDConfig, MSDDraftModel, decouple_msd_inputs
+from specforge.modeling.draft.msd import MSDConfig, MSDDraftModel, _rotate_half, decouple_msd_inputs
 from src.analyze.Validate_Sparrow_hypothesises.paper_baselines_lib import (
     _strip_state_dict_prefix,
     _tree_ancestors_mask,
@@ -93,9 +93,13 @@ def is_sparrow_export_config(config_path: Path) -> bool:
 def resolve_msd_sparrow_checkpoint_path(path: Path) -> Path:
     resolved = Path(path)
     if resolved.is_dir():
-        candidate = resolved / "pytorch_model.bin"
-        if candidate.is_file():
-            return candidate
+        for name in ("pytorch_model.bin", "training_state.pt"):
+            candidate = resolved / name
+            if candidate.is_file():
+                return candidate
+        from specforge.export.checkpoint_io import resolve_training_state_path
+
+        return Path(resolve_training_state_path(str(resolved)))
     return resolved
 
 
@@ -308,12 +312,42 @@ class _BaseTreeDraftAdapter(nn.Module):
     tree_max_nodes: int = 59
     needs_embed_capture: bool = False
     mid_layer_idx: int | None = None
+    rope_mode: str = "1d"
 
-    def __init__(self, checkpoint_path: Path, config_path: Path) -> None:
+    def __init__(self, checkpoint_path: Path, config_path: Path, *, rope_mode: str = "1d") -> None:
         super().__init__()
         self.checkpoint_path = Path(checkpoint_path)
         self.config_path = Path(config_path)
+        self.rope_mode = str(rope_mode)
         self.last_speculative_metrics: dict[str, Any] = {}
+
+    def _draft_position_plan(
+        self,
+        *,
+        all_pos: torch.Tensor,
+        prompt_len: int,
+        keep_pos: torch.Tensor,
+        tail_len: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, int]:
+        if self.rope_mode == "mrope":
+            prefill_pos = all_pos[..., :prompt_len].index_select(-1, keep_pos)
+            return all_pos, prefill_pos, prompt_len
+        draft_prefix_len = int(keep_pos.numel())
+        all_draft_pos = self._build_1d_positions(draft_prefix_len + tail_len, device)
+        return all_draft_pos, all_draft_pos[..., :draft_prefix_len], draft_prefix_len
+
+    def _capture_chunk_all_layers(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        position_ids: torch.Tensor,
+        past_key_values: DynamicCache,
+        full_mask: torch.Tensor,
+        region_idx: dict[str, torch.Tensor],
+    ) -> list[dict[str, dict[str, float | int | None]]] | None:
+        del hidden_states, position_ids, past_key_values, full_mask, region_idx
+        return None
 
     def _prefill_fused_inputs(
         self,
@@ -576,8 +610,12 @@ class _BaseTreeDraftAdapter(nn.Module):
         sel_s = time.perf_counter() - sel_t0
 
         draft_prefix_len = int(keep_pos.numel())
-        all_draft_pos = self._build_1d_positions(
-            draft_prefix_len + max_new_tokens + self.tree_depth + self.tree_max_nodes + 16, device
+        all_draft_pos, prefill_pos, gen_pos_base = self._draft_position_plan(
+            all_pos=all_pos,
+            prompt_len=prompt_len,
+            keep_pos=keep_pos,
+            tail_len=max_new_tokens + self.tree_depth + self.tree_max_nodes + 16,
+            device=device,
         )
 
         d_cache = DynamicCache()
@@ -595,7 +633,7 @@ class _BaseTreeDraftAdapter(nn.Module):
         )
         d_out_prefill = self._layer_forward_cached(
             prefill_fused,
-            position_ids=all_draft_pos[..., :draft_prefix_len],
+            position_ids=prefill_pos,
             past_key_values=d_cache,
         )
         _sync(device)
@@ -612,7 +650,7 @@ class _BaseTreeDraftAdapter(nn.Module):
         output_ids[:, prompt_len : prompt_len + 1] = anchor
 
         start = prompt_len
-        draft_cursor = draft_prefix_len
+        draft_cursor = gen_pos_base
         verify_s = 0.0
         target_kv_peak = _dynamic_cache_bytes(t_cache)
         draft_kv_peak = _dynamic_cache_bytes(d_cache)
@@ -888,11 +926,20 @@ class _BaseTreeDraftAdapter(nn.Module):
         )
         draft_prefix_len = int(keep_pos.numel())
         gen_len = len(out_ids_list)
-        all_draft_pos = self._build_1d_positions(draft_prefix_len + max(gen_len, 1) + 4, device)
+        starts = position_ids[:, :, -1:] + 1
+        gen_offsets = torch.arange(max(gen_len, 1) + 4, device=device).view(1, 1, -1)
+        all_pos = torch.cat([position_ids, starts + gen_offsets], dim=-1)
+        all_draft_pos, prefill_pos, gen_pos_base = self._draft_position_plan(
+            all_pos=all_pos,
+            prompt_len=prompt_len,
+            keep_pos=keep_pos,
+            tail_len=max(gen_len, 1) + 4,
+            device=device,
+        )
         d_cache = DynamicCache()
         _ = self._layer_forward_cached(
             prefill_fused,
-            position_ids=all_draft_pos[..., :draft_prefix_len],
+            position_ids=prefill_pos,
             past_key_values=d_cache,
         )
 
@@ -905,6 +952,8 @@ class _BaseTreeDraftAdapter(nn.Module):
         # Walk generated tokens in chunks of tree_depth to compute exact attention per output third
         third_records: dict[int, list[dict[str, dict[str, float | int | None]]]] = {1: [], 2: [], 3: []}
         band_records: dict[int, list[dict[str, dict[str, float | int | None]]]] = {0: [], 1: [], 2: [], 3: []}
+        third_records_by_layer: dict[int, dict[int, list[dict[str, dict[str, float | int | None]]]]] = {}
+        band_records_by_layer: dict[int, dict[int, list[dict[str, dict[str, float | int | None]]]]] = {}
         if gen_len > 1:
             gen_cond = target_last_h[:, prompt_len : prompt_len + gen_len - 1, :]
             gen_next = torch.tensor([out_ids_list[1:]], dtype=torch.long, device=device)
@@ -915,13 +964,10 @@ class _BaseTreeDraftAdapter(nn.Module):
             for g_start in range(0, gen_len - 1, step):
                 g_end = min(gen_len - 1, g_start + step)
                 q_fused = gen_fused[:, g_start:g_end, :]
-                q_pos = all_draft_pos[..., draft_prefix_len + g_start : draft_prefix_len + g_end]
-                q, k, _v, h_dim = self._compute_layer_qkv(
-                    q_fused, position_ids=q_pos, past_key_values=d_cache
-                )
-                kv_len = k.shape[2]
-                q_len = q.shape[2]
-                past_len = kv_len - q_len
+                q_pos = all_draft_pos[..., gen_pos_base + g_start : gen_pos_base + g_end]
+                q_len = int(q_fused.shape[1])
+                past_len = int(d_cache.get_seq_length())
+                kv_len = past_len + q_len
                 gen_key_idx = torch.arange(draft_prefix_len, past_len, dtype=torch.long, device=device)
                 cur_key_idx = torch.arange(past_len, kv_len, dtype=torch.long, device=device)
                 region_idx = {
@@ -935,16 +981,45 @@ class _BaseTreeDraftAdapter(nn.Module):
                     [torch.ones((1, 1, q_len, past_len), dtype=torch.bool, device=device), sub_causal],
                     dim=-1,
                 )
-                stats = _compute_region_attention_stats(
-                    q, k, full_mask, region_idx, head_dim=h_dim
-                )
                 third = _output_third(g_start, gen_len)
-                third_records[third].append(stats)
                 band = min(3, g_start // 32)
-                band_records[band].append(stats)
-                _ = self._layer_forward_cached(
-                    q_fused, position_ids=q_pos, past_key_values=d_cache
+                layer_stats = self._capture_chunk_all_layers(
+                    q_fused,
+                    position_ids=q_pos,
+                    past_key_values=d_cache,
+                    full_mask=full_mask,
+                    region_idx=region_idx,
                 )
+                if layer_stats is not None:
+                    for layer_idx, lstat in enumerate(layer_stats):
+                        third_records_by_layer.setdefault(layer_idx, {1: [], 2: [], 3: []})[third].append(lstat)
+                        band_records_by_layer.setdefault(layer_idx, {0: [], 1: [], 2: [], 3: []})[band].append(lstat)
+                    if len(layer_stats) == 1:
+                        stats = layer_stats[0]
+                    else:
+                        stats = {}
+                        for rname in layer_stats[0]:
+                            ms = [float(ls[rname]["mass"]) for ls in layer_stats if ls[rname]["mass"] is not None]
+                            ds = [float(ls[rname]["density"]) for ls in layer_stats if ls[rname]["density"] is not None]
+                            stats[rname] = {
+                                "key_count": layer_stats[0][rname]["key_count"],
+                                "mass": (sum(ms) / len(ms)) if ms else None,
+                                "density": (sum(ds) / len(ds)) if ds else None,
+                            }
+                else:
+                    q, k, _v, h_dim = self._compute_layer_qkv(
+                        q_fused, position_ids=q_pos, past_key_values=d_cache
+                    )
+                    stats = _compute_region_attention_stats(
+                        q, k, full_mask, region_idx, head_dim=h_dim
+                    )
+                    third_records_by_layer.setdefault(0, {1: [], 2: [], 3: []})[third].append(stats)
+                    band_records_by_layer.setdefault(0, {0: [], 1: [], 2: [], 3: []})[band].append(stats)
+                    _ = self._layer_forward_cached(
+                        q_fused, position_ids=q_pos, past_key_values=d_cache
+                    )
+                third_records[third].append(stats)
+                band_records[band].append(stats)
 
         retained_visual_positions = [
             int(p) for p in keep_pos.tolist() if bool(visual_mask[0, p].item())
@@ -957,6 +1032,8 @@ class _BaseTreeDraftAdapter(nn.Module):
             "output_token_count": gen_len,
             "third_records": third_records,
             "band_records": band_records,
+            "third_records_by_layer": third_records_by_layer,
+            "band_records_by_layer": band_records_by_layer,
         }
 
     @torch.inference_mode()
@@ -1023,11 +1100,20 @@ class _BaseTreeDraftAdapter(nn.Module):
         lm_head = _resolve_target_lm_head(target)
         anchor = torch.tensor([[out_ids_list[0]]], dtype=torch.long, device=device)
 
+        starts = position_ids[:, :, -1:] + 1
+        gen_offsets = torch.arange(gen_len + self.tree_depth + 4, device=device).view(1, 1, -1)
+        all_pos = torch.cat([position_ids, starts + gen_offsets], dim=-1)
+
         def run_branch(is_cut: bool) -> tuple[list[list[torch.Tensor]], list[int]]:
             keep_mask = (~visual_mask) if is_cut else torch.ones_like(input_ids, dtype=torch.bool)
             keep_pos = torch.nonzero(keep_mask[0], as_tuple=False).flatten()
-            prefix_len = int(keep_pos.numel())
-            draft_pos = self._build_1d_positions(prefix_len + gen_len + self.tree_depth + 4, device)
+            draft_pos, prefill_pos, gen_pos_base = self._draft_position_plan(
+                all_pos=all_pos,
+                prompt_len=prompt_len,
+                keep_pos=keep_pos,
+                tail_len=gen_len + self.tree_depth + 4,
+                device=device,
+            )
             d_cache = DynamicCache()
             prefill_fused = self._prefill_fused_inputs(
                 target_embed=target_embed,
@@ -1041,7 +1127,7 @@ class _BaseTreeDraftAdapter(nn.Module):
                 zero_visual=False,
             )
             prefill_out = self._layer_forward_cached(
-                prefill_fused, position_ids=draft_pos[..., :prefix_len], past_key_values=d_cache
+                prefill_fused, position_ids=prefill_pos, past_key_values=d_cache
             )
             logits_by_block: list[list[torch.Tensor]] = []
             block_size = self.tree_depth
@@ -1065,7 +1151,7 @@ class _BaseTreeDraftAdapter(nn.Module):
                         step_fused = self._step_fused_inputs(
                             cond_hidden=cur_h, next_token_ids=tok, target_embed=target_embed
                         )
-                        s_pos = draft_pos[..., prefix_len + cursor_out + s_idx - 1 : prefix_len + cursor_out + s_idx]
+                        s_pos = draft_pos[..., gen_pos_base + cursor_out + s_idx - 1 : gen_pos_base + cursor_out + s_idx]
                         cur_h = self._layer_forward_cached(
                             step_fused, position_ids=s_pos, past_key_values=d_cache
                         )
@@ -1083,7 +1169,7 @@ class _BaseTreeDraftAdapter(nn.Module):
                 adv_fused = self._step_fused_inputs(
                     cond_hidden=cond_adv, next_token_ids=tok_adv, target_embed=target_embed
                 )
-                adv_pos = draft_pos[..., prefix_len + cursor_out : prefix_len + next_cursor]
+                adv_pos = draft_pos[..., gen_pos_base + cursor_out : gen_pos_base + next_cursor]
                 adv_out = self._layer_forward_cached(
                     adv_fused, position_ids=adv_pos, past_key_values=d_cache
                 )
@@ -1149,7 +1235,7 @@ def _crop_cache(cache: DynamicCache, length: int) -> None:
 
 
 class MSDSpecAdapter(_BaseTreeDraftAdapter):
-    """Adapter for MSD-Qwen2.5VL-3B-Instruct depth-1 upstream layout (``fc.*``)."""
+    """Adapter for MSD-Qwen2.5VL-3B-Instruct 1/3/5-layer tree drafters."""
 
     tree_depth = 5
     tree_top_k = 10
@@ -1157,8 +1243,15 @@ class MSDSpecAdapter(_BaseTreeDraftAdapter):
     needs_embed_capture = True
     mid_layer_idx = None
 
-    def __init__(self, draft: MSDDraftModel, checkpoint_path: Path, config_path: Path) -> None:
-        super().__init__(checkpoint_path, config_path)
+    def __init__(
+        self,
+        draft: MSDDraftModel,
+        checkpoint_path: Path,
+        config_path: Path,
+        *,
+        rope_mode: str = "1d",
+    ) -> None:
+        super().__init__(checkpoint_path, config_path, rope_mode=rope_mode)
         self.draft = draft
 
     def _build_1d_positions(self, total_len: int, device: torch.device) -> torch.Tensor:
@@ -1240,8 +1333,6 @@ class MSDSpecAdapter(_BaseTreeDraftAdapter):
             cos, sin = attn.rotary(normed, position_ids)
             cos = cos.unsqueeze(1)
             sin = sin.unsqueeze(1)
-            from specforge.modeling.draft.msd import _rotate_half
-
             q = q * cos + _rotate_half(q) * sin
             k = k * cos + _rotate_half(k) * sin
             k, v = past_key_values.update(k, v, layer_idx)
@@ -1255,6 +1346,13 @@ class MSDSpecAdapter(_BaseTreeDraftAdapter):
                     [torch.ones((1, 1, q_len, prefix_len), dtype=torch.bool, device=q.device), sub_mask],
                     dim=-1,
                 )
+                att = F.scaled_dot_product_attention(
+                    q, k_rep, v_rep, attn_mask=full_mask, scale=1.0 / math.sqrt(attn.head_dim)
+                )
+            elif kv_len == q_len:
+                att = F.scaled_dot_product_attention(
+                    q, k_rep, v_rep, attn_mask=None, is_causal=(q_len > 1), scale=1.0 / math.sqrt(attn.head_dim)
+                )
             else:
                 past_len = kv_len - q_len
                 sub_causal = torch.tril(torch.ones((1, 1, q_len, q_len), dtype=torch.bool, device=q.device))
@@ -1262,12 +1360,51 @@ class MSDSpecAdapter(_BaseTreeDraftAdapter):
                     [torch.ones((1, 1, q_len, past_len), dtype=torch.bool, device=q.device), sub_causal],
                     dim=-1,
                 )
+                att = F.scaled_dot_product_attention(
+                    q, k_rep, v_rep, attn_mask=full_mask, scale=1.0 / math.sqrt(attn.head_dim)
+                )
+            out = out + attn.o_proj(att.transpose(1, 2).contiguous().view(1, q_len, -1))
+            out = out + layer.mlp(layer.post_attention_layernorm(out))
+        return out
+
+    def _capture_chunk_all_layers(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        position_ids: torch.Tensor,
+        past_key_values: DynamicCache,
+        full_mask: torch.Tensor,
+        region_idx: dict[str, torch.Tensor],
+    ) -> list[dict[str, dict[str, float | int | None]]]:
+        q_len = int(hidden_states.shape[1])
+        out = hidden_states
+        layer_stats: list[dict[str, dict[str, float | int | None]]] = []
+        for layer_idx, layer in enumerate(self.draft.layers):
+            attn = layer.self_attn
+            normed = layer.input_layernorm(out)
+            q = attn._shape(attn.q_proj(normed), attn.num_heads)
+            k = attn._shape(attn.k_proj(normed), attn.num_key_value_heads)
+            v = attn._shape(attn.v_proj(normed), attn.num_key_value_heads)
+            cos, sin = attn.rotary(normed, position_ids)
+            cos = cos.unsqueeze(1)
+            sin = sin.unsqueeze(1)
+            q = q * cos + _rotate_half(q) * sin
+            k = k * cos + _rotate_half(k) * sin
+            k, v = past_key_values.update(k, v, layer_idx)
+            layer_stats.append(
+                _compute_region_attention_stats(
+                    q, k, full_mask, region_idx, head_dim=attn.head_dim
+                )
+            )
+            g = attn.num_heads // attn.num_key_value_heads
+            k_rep = k.repeat_interleave(g, dim=1) if g > 1 else k
+            v_rep = v.repeat_interleave(g, dim=1) if g > 1 else v
             att = F.scaled_dot_product_attention(
                 q, k_rep, v_rep, attn_mask=full_mask, scale=1.0 / math.sqrt(attn.head_dim)
             )
             out = out + attn.o_proj(att.transpose(1, 2).contiguous().view(1, q_len, -1))
             out = out + layer.mlp(layer.post_attention_layernorm(out))
-        return out
+        return layer_stats
 
     def _compute_layer_qkv(
         self,
@@ -1276,8 +1413,6 @@ class MSDSpecAdapter(_BaseTreeDraftAdapter):
         position_ids: torch.Tensor,
         past_key_values: DynamicCache,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
-        from specforge.modeling.draft.msd import _rotate_half
-
         layer = self.draft.layers[0]
         attn = layer.self_attn
         normed = layer.input_layernorm(hidden_states)
@@ -1477,16 +1612,30 @@ def load_msd_3b_d1_adapter(
         attention_bias=bool(cfg_payload.get("attention_bias", True)),
     )
     draft = MSDDraftModel(cfg)
-    raw_sd = torch.load(ckpt_file, map_location="cpu", weights_only=True)
+    if ckpt_file.name == "training_state.pt":
+        raw_obj = torch.load(ckpt_file, map_location="cpu", weights_only=False)
+    else:
+        raw_obj = torch.load(ckpt_file, map_location="cpu", weights_only=True)
+    raw_sd = raw_obj["draft_state_dict"] if isinstance(raw_obj, dict) and "draft_state_dict" in raw_obj else raw_obj
     mapped: dict[str, Any] = {}
     for k, v in _strip_state_dict_prefix(raw_sd).items():
         if k.startswith("fc."):
             mapped["fusion_projection." + k[len("fc.") :]] = v
         else:
             mapped[k] = v
-    draft.load_state_dict(mapped, strict=True)
+    incompatible = draft.load_state_dict(mapped, strict=False)
+    unexpected = list(incompatible.unexpected_keys)
+    missing = [k for k in incompatible.missing_keys if k != "embed_tokens.weight"]
+    if missing or unexpected:
+        raise RuntimeError(f"MSD checkpoint mismatch: missing={missing}, unexpected={unexpected}")
+    # MSDSpecAdapter always resolves token embeddings via target_embed; drop duplicate ~622MB table.
+    draft.embed_tokens = None  # type: ignore[assignment]
+    rope_mode = str(cfg_payload.get("rope_mode", "1d"))
     draft = draft.to(device=device, dtype=dtype).eval()
-    return MSDSpecAdapter(draft, ckpt_file, Path(config_path))
+    return MSDSpecAdapter(draft, ckpt_file, Path(config_path), rope_mode=rope_mode)
+
+
+load_msd_adapter = load_msd_3b_d1_adapter
 
 
 def load_sparrow_3b_adapter(

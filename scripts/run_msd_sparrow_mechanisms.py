@@ -282,27 +282,49 @@ def _write_variant_outputs(
         sidecar_path = variant_dir / "mechanism_evidence.json.gz"
         sidecar_rows = []
         for r in attn_rows:
-            for third_str, regs in r.get("by_output_third", {}).items():
-                sidecar_rows.append(
-                    {
-                        "row_id": r["row_id"],
-                        "checkpoint_name": r["checkpoint_name"],
-                        "sample_id": r["sample_id"],
-                        "target_visual_tokens": r["target_visual_tokens"],
-                        "visual_condition": r["visual_condition"],
-                        "layer_index": 0,
-                        "axis": "normalized_output_third",
-                        "index": int(third_str),
-                        "regions": regs,
-                    }
-                )
+            by_layer = r.get("by_layer")
+            if isinstance(by_layer, dict) and by_layer:
+                for layer_str, ldata in sorted(by_layer.items(), key=lambda kv: int(kv[0])):
+                    for third_str, regs in (ldata.get("by_output_third") or {}).items():
+                        sidecar_rows.append(
+                            {
+                                "row_id": r["row_id"],
+                                "checkpoint_name": r["checkpoint_name"],
+                                "sample_id": r["sample_id"],
+                                "target_visual_tokens": r["target_visual_tokens"],
+                                "visual_condition": r["visual_condition"],
+                                "layer_index": int(layer_str),
+                                "axis": "normalized_output_third",
+                                "index": int(third_str),
+                                "regions": regs,
+                            }
+                        )
+            else:
+                for third_str, regs in r.get("by_output_third", {}).items():
+                    sidecar_rows.append(
+                        {
+                            "row_id": r["row_id"],
+                            "checkpoint_name": r["checkpoint_name"],
+                            "sample_id": r["sample_id"],
+                            "target_visual_tokens": r["target_visual_tokens"],
+                            "visual_condition": r["visual_condition"],
+                            "layer_index": 0,
+                            "axis": "normalized_output_third",
+                            "index": int(third_str),
+                            "regions": regs,
+                        }
+                    )
         with gzip.open(sidecar_path, "wt", encoding="utf-8") as handle:
             json.dump(
                 {
                     "schema_version": 1,
                     "checkpoint_name": variant_name,
                     "cases": [
-                        {k: v for k, v in r.items() if k not in ("overall_regions", "by_output_third", "by_position_band")}
+                        {
+                            k: v
+                            for k, v in r.items()
+                            if k not in ("overall_regions", "by_output_third", "by_position_band", "by_layer")
+                        }
                         for r in attn_rows
                     ],
                     "attention": sidecar_rows,
@@ -556,6 +578,17 @@ def main() -> int:
                                 for b in (0, 1, 2, 3)
                                 if cap["band_records"][b]
                             }
+                            by_layer = {}
+                            for layer_idx, l_thirds in sorted((cap.get("third_records_by_layer") or {}).items()):
+                                l_all = [s for recs in l_thirds.values() for s in recs]
+                                by_layer[str(layer_idx)] = {
+                                    "overall_regions": _aggregate_region_dicts(l_all),
+                                    "by_output_third": {
+                                        str(t): _aggregate_region_dicts(l_thirds[t])
+                                        for t in (1, 2, 3)
+                                        if l_thirds.get(t)
+                                    },
+                                }
                             entry = {
                                 "row_id": row_id,
                                 "checkpoint_name": vname,
@@ -572,6 +605,7 @@ def main() -> int:
                                 "overall_regions": overall,
                                 "by_output_third": by_third,
                                 "by_position_band": by_band,
+                                **({"by_layer": by_layer} if by_layer else {}),
                             }
                             writer.write(json.dumps(entry, ensure_ascii=False) + "\n")
                             writer.flush()
