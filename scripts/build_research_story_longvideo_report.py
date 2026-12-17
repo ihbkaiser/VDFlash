@@ -22,7 +22,7 @@ from matplotlib.patches import FancyBboxPatch
 import numpy as np
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[1]
-OUT_DIR = WORKSPACE_ROOT / "markdown" / "Tong_hop_Hieu_ung_va_Huong_Propose_LongVideo_20261217"
+OUT_DIR = WORKSPACE_ROOT / "markdown" / "Phantich_17_12_26" / "Tong_hop_Hieu_ung_va_Huong_Propose_LongVideo_20261217"
 FIG_DIR = OUT_DIR / "figures"
 TAB_DIR = OUT_DIR / "tables"
 
