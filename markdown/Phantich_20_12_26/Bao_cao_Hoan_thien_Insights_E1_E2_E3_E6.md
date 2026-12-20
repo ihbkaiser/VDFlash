@@ -107,6 +107,10 @@
 | | | **Full** | **`−0.425 [−0.560, −0.297]`** |
 
 - **Tương phản tổng hợp `mean(|drift|` ở `r5%, r10%, r25%`) trừ `mean(|drift|` ở `K64..K2048)`:** **`+0.058 [+0.027, +0.092]`** (hoàn toàn dương, tách khỏi 0).
+- **Đối chứng trên checkpoint thứ hai — `DFlash-Bal` 25K (anchor-level / video-level):**
+  - `VDC` R5 (`N=25`): `Full = 1.310 / 1.300`, `Cut = 1.319 / 1.308`, **`K256 = 1.351 / 1.340`**, **`Ret10 = 1.388 / 1.385`**.
+  - `Video-MME` R6 (`N=100`): `Full = 1.437 / 1.430`, `Cut = 1.591 / 1.581`, **`K256 = 1.604 / 1.594`**, **`Ret10 = 1.606 / 1.594`**.
+  - *Hàm ý:* Khống chế `K` nhỏ (`K=256`) không chỉ cứu `Smatched` mà còn vượt rõ cả `Full` lẫn `Cut` trên `DFlash-Bal` ở cả hai dataset (ngang hoặc sát `Ret10` vốn giữ tới `~2,431` visual token ở 25K).
 - **Ý nghĩa cốt lõi:** Bất kể chiều dài visual context `L` tăng **`8×`** (`3.0K → 24.3K`), mọi arm Fixed-K đều giữ nguyên `Δτ` so với `Cut` (4/4 CI cắt 0). Ngược lại, mọi arm tỷ lệ từ `r5%` trở lên đều tụt có ý nghĩa thống kê khi `L` tăng. Do đó thiết kế retention bắt buộc phải bị chặn theo **`K` tuyệt đối**, không phải `%`.
 
 ### 2.3 Đối chứng `A1b` (`24f hi-res 13K_A` trừ `48f lo-res 13K_C`, ngân sách xấp xỉ)
@@ -118,7 +122,10 @@
 | **r10%** | `+0.089 [−0.024, +0.206]` (`SD=0.303`) | `−0.077 [−0.268, +0.100]` (`SD=0.934`) |
 | **Full** | `+0.039 [−0.056, +0.130]` (`SD=0.246`) | `−0.064 [−0.223, +0.086]` (`SD=0.786`) |
 
-*Giới hạn bắt buộc ghi:* Cả hai dataset đều có CI cắt 0 và độ lệch chuẩn liên-video cao (`SD = 0.79–0.95` trên Video-MME do khác biệt trajectory giữa 24f vs 48f). `A1b` là đối chứng **ngân sách xấp xỉ (approx budget)**; **cấm tuyên bố iso-L chính xác**.
+*Mức lệch ngân sách thực tế & giới hạn bắt buộc ghi:*
+- **`VDC` R5:** `0/25` video khớp tuyệt đối `L_A == L_C` (nhóm `4:3` lệch `4.07%`, nhóm `16:9` lệch `15.15%`).
+- **`Video-MME` R6:** `0/100` video khớp tuyệt đối (`mean L_A = 12,151` vs `mean L_C = 11,734`; `rel_diff mean = 4.45%`, `median = 5.00%`, `max = 5.00%`).
+- Cả hai dataset đều có CI cắt 0 và `SD` liên-video cao (`SD = 0.79–0.95` trên `Video-MME` do khác biệt trajectory giữa 24f vs 48f). `A1b` là đối chứng **ngân sách xấp xỉ (approx budget)**; **cấm tuyên bố iso-L chính xác**.
 
 ---
 
@@ -131,6 +138,17 @@
 Trên mọi can thiệp KV sau projection và RoPE, đẳng thức cố định `Q` tầng 1 $o_{V0} = (1 - p_V) \cdot o_{\text{Mask}}$ với $p_V = \sigma(D_h)$ được xác nhận trên BF16 thực:
 - **`VDC` R5:** `o_V0 max_err = 1.62e-5` (`Smatched`, `D_h=+0.021, p_V=0.536`) / `1.81e-5` (`Bal`, `D_h=−0.688, p_V=0.421`).
 - **`Video-MME` R6:** `o_V0 max_err = 1.91e-5` (`Smatched`, **`D_h=+0.917, p_V=0.637`**) / `2.48e-5` (`Bal`, **`D_h=−0.427, p_V=0.461`**).
+
+**Bằng chứng khuếch đại dilution theo chiều sâu lớp ngay trong `DFlash` (3 lớp, Full 25K):**
+
+| Model | Dataset | `p_V` tầng 0 → TB 3 lớp | `D_h` tầng 0 → TB 3 lớp | Diễn giải |
+|---|---|---:|---:|---|
+| **`DFlash-Smatched`** | `VDC` R5 | `0.414` → **`0.536`** | `−1.252` → **`+0.021`** | Khối lượng visual tăng `+12.2` điểm % qua các lớp |
+| **`DFlash-Smatched`** | `Video-MME` R6 | `0.466` → **`0.637`** | `−0.654` → **`+0.917`** | Khối lượng visual tăng **`+17.1` điểm %** qua các lớp |
+| **`DFlash-Bal`** | `VDC` R5 | `0.326` → **`0.421`** | `−1.875` → **`−0.688`** | Tăng `+9.5` điểm % (nền thấp hơn `Smatched`) |
+| **`DFlash-Bal`** | `Video-MME` R6 | `0.359` → **`0.461`** | `−1.553` → **`−0.427`** | Tăng `+10.2` điểm % (nền thấp hơn `Smatched`) |
+
+*(Hiện tượng `p_V` leo thang từ tầng 0 lên trung bình 3 lớp trong `DFlash` khớp nhất quán với phát hiện `MSD-3B (d=5)` có tương tác lan truyền cache siêu cộng ở Phần 3.3.)*
 
 **Giá trị trung bình thô từng arm trên `Video-MME` 25K (`N=100`, video-level mean):**
 - `DFlash-Smatched`: `Full=0.941`, `V0_Full=1.099`, `Mask=Cut=1.588`, `r10%=1.471`, `V0_Ret10=1.492`, `SwapV_Ret10=1.457`, `SwapKV_Ret10=1.466`.
@@ -185,7 +203,8 @@ Trên mọi can thiệp KV sau projection và RoPE, đẳng thức cố định 
 | Thí nghiệm | `VDC` R5 (`N=25`) | `Video-MME` R6 (`N=100`) | Ý nghĩa |
 |---|---|---|---|
 | **`A4` exact int-K Iso-512 (`Smatched` 25K)** | `TF512 = 1.345` (`354.8V/157.2T`), `VH512 = 1.132` (`461.2V/50.8T`), `Cut = 1.344` | **`TF512 = 1.578`** (anchor `1.581`; `311.4V/200.6T`), **`VH512 = 1.084`** (anchor `1.066`; `425.9V/86.1T`), `Cut = 1.588` (anchor `1.593`) | Mọi `6,033` anchor đều đúng `kept_vis + kept_txt == 512` |
-| **`A4`: `TF512 − VH512`** | **`+0.214 [+0.147, +0.301]`** | **`+0.494 [+0.350, +0.673]`** (**`H3b` PASS, `p_holm = 0.0005`**) | Mạnh **gấp `2.3×`** trên `Video-MME`; nhưng `TF512 ≈ Cut` → **Allocation Insight, không làm Method** |
+| **`A4`: `TF512 − VH512`** | **`+0.214 [+0.147, +0.301]`** | **`+0.494 [+0.350, +0.673]`** (**`H3b` PASS, `p_holm = 0.0005`**) | Mạnh **gấp `2.3×`** trên `Video-MME`; ưu tiên text thắng áp đảo |
+| **`A4`: `TF512 − Cut`** | `+0.001 [−0.020, +0.023]` | **`−0.010 [−0.026, +0.006]`** | Hòa `Cut` trên cả 2 dataset → **Allocation Insight, không làm Method** |
 | **`A5` (`Bal` Cut 25K, `G/N/S/A` vid-mean)** | `G=1.308, N=1.175, S=1.155, A=1.142` | `G=1.581, N=1.491, S=1.469, A=1.488` | Ngay cả khi cắt sạch visual KV, `H[T]` vẫn mang tín hiệu video thật |
 | **`A5`: `G − S` / `G − A` / `G − N`** | `+0.153` / `+0.166` / `+0.133` | **`+0.111 [+0.080, +0.143]`** (`p>0<1e-4`) / `+0.093` / `+0.090` | Strict `H0: μ <= +0.10` (`p_holm=0.381`), hiệu ứng `> 0` cực chắc |
 | **`A3` (`Bal` history 25K)** | **`Recent32 − Uniform32 = +0.086 [+0.035, +0.137]`** | *(chỉ chạy lịch sử R5, không lặp lại)* | Token văn bản gần nhất có giá trị dự đoán vượt trội |
@@ -214,11 +233,12 @@ Trên mọi can thiệp KV sau projection và RoPE, đẳng thức cố định 
 | Dataset | Arm | `ms/tok` | Speedup | `τ_eff` | `ms/vòng` | Verify% | Draft% | Compact% | KV Read (MiB) | KV Res (MiB) | Peak Res (GiB) | Exact Parity |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **`VDC` R5 (`N=10`, 3 rep)** | AR | `17.00` | `1.00×` | — | — | — | — | — | — | — | — | `1.000` |
-| **`VDC` R5** | Full | `13.92` | `1.22×` | `2.805` | `38.93` | `86.1%` | `9.8%` | — | `6,484.9` | `72.71` | `~14.78` | `~0.05` |
-| **`VDC` R5** | TF512_dyn | `11.67` | `1.46×` | `3.320` | `39.19` | `85.3%` | `6.9%` | — | `114.3` | `2.23` | `~14.78` | `~0.05` |
-| **`VDC` R5** | Cut | `11.21` | `1.52×` | `3.400` | `38.85` | `86.2%` | `6.8%` | — | `35.6` | `0.85` | `~14.78` | `~0.05` |
-| **`VDC` R5** | K256 | `11.15` | `1.52×` | `3.413` | `39.42` | `84.9%` | `6.7%` | — | `89.0` | `1.58` | `~14.78` | `~0.05` |
-| **`VDC` R5** | **`Ret1%`** | **`11.08`** | **`1.53×`** | **`3.413`** | **`39.17`** | **`85.4%`** | **`6.7%`** | **`2.3%`** | **`86.5`** | **`1.56`** | `~14.78` | `~0.05` |
+| **`VDC` R5** | Full | `13.92` | `1.22×` | `2.805` | `38.93` | `86.1%` | `9.8%` | `2.3%` | `6,484.9` | `72.71` | `14.78` | `0.100` |
+| **`VDC` R5** | TF512_dyn | `11.67` | `1.46×` | `3.320` | `39.19` | `85.3%` | `6.9%` | `2.3%` | `114.3` | `2.23` | `14.78` | `0.100` |
+| **`VDC` R5** | Ret10% | `11.38` | `1.49×` | `3.280` | `39.32` | `85.1%` | `6.9%` | `2.3%` | `567.8` | `8.02` | `14.78` | `0.000` |
+| **`VDC` R5** | Cut | `11.21` | `1.52×` | `3.400` | `38.85` | `86.2%` | `6.8%` | `2.3%` | `35.6` | `0.85` | `14.78` | `0.000` |
+| **`VDC` R5** | K256 | `11.15` | `1.52×` | `3.413` | `39.42` | `84.9%` | `6.7%` | `2.3%` | `89.0` | `1.58` | `14.78` | `0.000` |
+| **`VDC` R5** | **`Ret1%`** | **`11.08`** | **`1.53×`** | **`3.413`** | **`39.17`** | **`85.4%`** | **`6.7%`** | **`2.3%`** | **`86.5`** | **`1.56`** | `14.78` | `0.100` |
 | **`VMME` R6 (`M=20`)** | AR | `16.95` | `1.00×` | `1.000` | — | — | — | — | — | — | — | `1.000` |
 | **`VMME` R6** | Full | `15.92` | `1.06×` | `2.569` | `38.89` | `86.0%` | `9.7%` | `2.3%` | `6,869.3` | `71.97` | `14.24` | `0.100` |
 | **`VMME` R6** | Ret1% | `10.80` | `1.57×` | `3.513` | `37.70` | `88.6%` | `7.0%` | `2.4%` | `87.9` | `1.63` | `14.24` | `0.150` |
@@ -226,7 +246,8 @@ Trên mọi can thiệp KV sau projection và RoPE, đẳng thức cố định 
 | **`VMME` R6** | TF512_dyn | `10.75` | **`1.58×`** | `3.625` | `37.81` | `88.3%` | `7.2%` | `2.4%` | `101.3` | `2.18` | `14.24` | `0.100` |
 | **`VMME` R6** | **`Cut`** | **`10.71`** | **`1.58×`** | **`3.626`** | **`37.74`** | **`88.6%`** | **`7.0%`** | **`2.4%`** | **`41.6`** | **`0.94`** | `14.24` | `0.050` |
 
-- **Lưu lượng & VRAM:** Khống chế `K` từ `Full` xuống `Ret1%` giảm lưu lượng đọc Draft KV **`75.0×`** trên `VDC` (`6,484.9 → 86.5 MiB`) và **`78.1×`** trên `Video-MME` (`6,869.3 → 87.9 MiB`), giảm KV resident **`46.6× / 44.2×`**, nhưng peak VRAM toàn cục vẫn phẳng (`~14.78 / 14.24 GiB`) vì Target KV (`~866–874 MiB`) và weights thống trị. *(Tree Build `0.9–1.0%`, Mask Build `0.3%`, Prefill `7.50–7.57 s` trên `Video-MME`.)*
+- **Đối chứng triển khai trên `DFlash-Bal` (`VDC` R5 `F4-B2`, `G63 25K`, `N=10`):** Trái ngược với `Smatched`, trên `Bal` nhánh **`Full` (`11.62 ms/tok`, `τ=3.373`) lại nhanh hơn `Cut` (`11.76 ms/tok`, `τ=3.223`)**. Đây là bằng chứng triển khai trực tiếp chứng minh **`Cut` không an toàn làm chiến lược mặc định đa-checkpoint**.
+- **Lưu lượng & VRAM:** Khống chế `K` từ `Full` xuống `Ret1%` giảm lưu lượng đọc Draft KV **`75.0×`** trên `VDC` (`6,484.9 → 86.5 MiB`) và **`78.1×`** trên `Video-MME` (`6,869.3 → 87.9 MiB`), giảm KV resident **`46.6× / 44.2×`**, nhưng peak VRAM toàn cục vẫn phẳng (`14.78 / 14.24 GiB`) vì Target KV (`~866–874 MiB`) và weights thống trị. *(Tree Build `0.9–1.0%`, Mask Build `0.3%`, Prefill `7.50–7.57 s` trên `Video-MME`.)*
 - **Đường hòa vốn triển khai ($\tau \ge (\tau_{\text{base}}/0.95)\times(1+\text{overhead})$):**
 
 | Overhead thêm / vòng | `VDC` vs `Ret1%` (`τ_base = 3.413`): `τ` cần (`>=5%`) | `VMME` vs `Cut` (`τ_base = 3.626`): `τ` cần (`>=5%`) | `Δτ` cần trên `VMME` |
@@ -247,7 +268,9 @@ Trên mọi can thiệp KV sau projection và RoPE, đẳng thức cố định 
 
 *Giải thích quan trọng:*
 1. Trên **`Stream 1` (MCQ 1–2 token chính thức)**, speculative decoding đạt **`100.0%` exact token & letter parity** và **giữ nguyên `56.0%` accuracy**. *(Chú ý: `ms/tok` trên 1–2 token cao hơn AR do overhead 1 vòng verify/draft; lợi ích speedup nằm ở sinh chuỗi dài `Stream 2`, đạt **`1.57–1.58×`**.)*
-2. Trên **`Stream 2` (256 token mô tả tự do, KHÔNG PHẢI accuracy chính thức)**, `exact_parity` đạt `5–15%` do **nhiễu tích lũy BF16 (~1–2 ULP ≈ `0.125–0.25`) giữa GEMV (`q=1`) và GEMM (`q=16/64`)** tại `2–11` vị trí hòa điểm (`margin < 0.10`), đã được xác nhận bằng kiểm định Target-only ở R5 ([`parity_bf16_diagnosis.json`](../../results/final_v22_r5/parity_bf16_diagnosis.json): `likely_mask_or_rope_bug = false`, `tree_fa − tree_sdpa max = 0.25`, `linear` cũng lệch ngang `G30/G63`).
+2. Trên **`Stream 2` (chuỗi mô tả tự do `mean n_tokens ≈ 239–249`, KHÔNG PHẢI accuracy chính thức)**:
+   - Cột `Exact Parity` trong Table 1 là **video-weighted (`0.050–0.150`)**; nếu tính **run-weighted (`40` runs/arm: `10×3 + 10×1`)** là: `Full = 0.050` (`median first_div pos = 23.5`), `K256 = 0.050` (`pos = 56.0`), `Cut = 0.075` (`pos = 39.0`), `TF512_dyn = 0.100` (`pos = 78.0`), `Ret1% = 0.125` (`pos = 56.0`).
+   - Nguyên nhân gốc là **nhiễu tích lũy BF16 (~1–2 ULP ≈ `0.125–0.25`) giữa GEMV (`q=1`) và GEMM (`q=16/64`)** tại `2–11` vị trí hòa điểm (`margin < 0.10`), đã được xác nhận bằng kiểm định Target-only ở R5 ([`parity_bf16_diagnosis.json`](../../results/final_v22_r5/parity_bf16_diagnosis.json): `likely_mask_or_rope_bug = false`, `tree_fa − tree_sdpa max = 0.25`, `linear` cũng lệch ngang `G30/G63`).
 
 ---
 
@@ -267,8 +290,39 @@ Trên mọi can thiệp KV sau projection và RoPE, đẳng thức cố định 
 | Trong ngân sách `512` int-K, ưu tiên text thắng áp đảo (`A4 +0.214` VDC, **`+0.494` VMME**); lợi ích V đúng cặp tập trung ở Top-20% `d_t` | Cấm gọi `A1b` là `iso-L` chính xác (chỉ approx budget); cấm gọi `A5 G−S` là grounding thuần tuyệt đối; cấm coi `TF512` là method mới |
 | `Stream 1` giữ nguyên `56.0%` Video-MME MCQ (`100%` token & letter parity); `Stream 2` đạt `1.53×` (`VDC`) / `1.58×` (`VMME`), Verify chiếm `85.4–88.6%` | Cấm tuyên bố "bit-exact lossless" ở BF16 cho chuỗi 256 token dài; cấm báo cáo số liệu `Stream 2` là accuracy chính thức của `Video-MME` |
 
-### 6.3 Bốn Ràng buộc Kỹ thuật cho Bước Thiết kế Method (`R6-C1`, Chờ Quyết định)
-1. **Không dùng tỷ lệ `r%` cố định:** Ràng buộc `E1` ép mọi cơ chế retention phải chặn theo **`K` tuyệt đối** (hoặc debias theo `log(K / K_0)`).
-2. **Không dùng `Cut` mù quáng:** `Cut` thua `Ret10` trên `Bal` (`VDC` `1.308 < 1.385`, `VMME` `1.581 < 1.594`) và mất trọn lợi ích visual tại **Top-20% `d_t`** trên cả hai checkpoint.
-3. **Biên latency của Target Verify rất chặt:** Trên `Stream 2`, `Verify` chiếm `85.4%` (`VDC`) – `88.6%` (`VMME`); để nhanh hơn baseline mạnh nhất thêm `>=5%` ở `0%` overhead phải đạt **`τ >= 3.593` (`VDC`) / `3.817` (`VMME`)**. Chỉ `logit debiasing` giữ Full 25K không tự tạo bước nhảy tốc độ vượt `Ret1%`/`Cut` mà cần kết hợp `K` nhỏ (hoặc cải thiện draft depth 2–5).
+### 6.3 Giới hạn Phạm vi Thực nghiệm Thực sự (Reviewer Scope Audit)
+Bốn giới hạn dưới đây không làm yếu kết luận của chương Analysis, nhưng cần nêu thẳng trong phần *Limitations / Experimental Scope* của paper:
+1. **`E1`:** Quét đủ 30 ô (`3K/13K/25K`) thực hiện trên `DFlash-Smatched`; `DFlash-Bal` hiện mới đo tại `25K` (`Cut/K256/Ret10/Full`).
+2. **`E2`:** So sánh `MSD-7B (d=1)` vs `MSD-3B (d=5)` tồn tại `depth confound`; đường cong `logit debiasing` mới đo trên `Smatched` (chưa quét `α` trên `Bal`).
+3. **`E3`:** `A3 (Recent32 − Uniform32)` chỉ đo trên `VDC` (`N=25`); `A4` chạy trên `Smatched`, `A5` chạy trên `Bal`.
+4. **`E6`:** Profiling tốc độ thật `Stream 2` trên `Video-MME` mới đo `3B / batch=1 / RTX 3090` (chưa đo latency cuối-tới-cuối trên `Bal` tại `Video-MME`, `7B`, hay `A100/H100`).
+
+---
+
+## Phần 7 — Bộ Tóm tắt Trình bày với Co-Authors & Khung Thảo luận Thiết kế Method (`R6-C1`)
+
+### 7.1 Kịch bản Tóm tắt 60 giây (4 câu chốt cho buổi họp nhóm)
+1. **Hiện tượng (`E1`):** Khi tăng độ dài video `8×` (`3K → 24.3K`), hiệu suất speculative decoding sụp đổ theo **số lượng visual token tuyệt đối `K`** chứ không theo tỷ lệ `%` (cả trên `VDC` lẫn `Video-MME`: `K2048` phẳng với spread `0.015`, trong khi `r25%` rơi `−0.225`).
+2. **Cơ chế (`E2`):** Nguyên nhân chi phối là **softmax attention dilution** — khối lượng chú ý vào visual leo thang qua các lớp draft (`DFlash Smatched Video-MME: p_V 0.466 → 0.637`), chuyển quy mô sạch sang **`MSD-7B d1`** (`FM−FF = +0.541`), và ở draft sâu (`MSD-3B d5`) còn cộng hưởng siêu cộng qua cache nhiều lớp (`MM−FM = +0.445`, `interaction = +0.347`); chỉ dịch `visual_logit_bias` mà **không xóa một key nào** đã phục hồi `Full 25K` vượt nhẹ `Cut`.
+3. **Phân bổ & Đuôi nặng (`E3` + `T1 d_t`):** Trong cùng ngân sách KV `512` token, ưu tiên text thắng áp đảo (`A4 TF512 − VH512 = +0.494` trên `Video-MME`), nhưng lợi ích của visual KV đúng cặp tập trung dồn vào **Top-20% anchor nhạy hình ảnh (`d_t >= P80`)** — ở `80%` anchor còn lại gần như bằng `0`, khiến `Cut` mù quáng làm hỏng `DFlash-Bal` và mất tín hiệu ở mọi câu trả lời cần nhìn video.
+4. **Kinh tế Phần cứng (`E6`):** Trên RTX 3090 độc quyền (`vdflash_fa`, `sdpa_fallback=0`), khống chế `K` nhỏ đã đẩy tốc độ từ `Full` (`1.22×` VDC / `1.06×` VMME) lên **`1.53× / 1.58×`** và giữ nguyên **`56.0%` MCQ chính thức (`100%` token & letter parity)**. Do `Target Verify` chiếm **`85.4–88.6%`** thời gian decode, muốn nhanh hơn baseline `Ret1%/Cut` thêm **`>= 5%`** ở `0%` overhead phải đạt **`τ >= 3.593` (`VDC`) / `3.817` (`VMME`)**.
+
+### 7.2 Bốn Ràng buộc Kỹ thuật Bắt buộc cho Method
+1. **Không dùng tỷ lệ `r%` cố định:** Mọi cơ chế retention phải chặn theo **`K` tuyệt đối** (hoặc debias theo `log(K / K_0)`).
+2. **Không dùng `Cut` mù quáng:** `Cut` thua `Ret10` trên `Bal` cả ở replay (`VDC 1.308 < 1.385`, `VMME 1.581 < 1.594`) lẫn latency thực (`VDC G63 Cut 11.76 > Full 11.62 ms/tok`), và làm mất toàn bộ lợi ích ở Top-20% `d_t`.
+3. **Nhắm đúng nút thắt `Target Verify` & depth 2–5:** Mọi overhead per-round thêm `5%` đòi tăng thêm `~+0.19` `τ` chỉ để hòa vốn với `Cut/Ret1%`. Trong khi đó conditional accuracy của draft ở depth 2–5 tụt từ `76.2% → 41.9%` (`E5`).
 4. **Không quay lại pooling/L18-TopK (`E4`) hay dynamic tree-shape routing (`E7`).**
+
+### 7.3 Bản đồ 3 Hướng Thiết kế Method Ứng viên để Bàn luận (`R6-C1`)
+
+| Hướng Method | Ý tưởng cốt lõi | Ưu điểm | Rủi ro / Nút thắt cần giải | Mức khớp với đường hòa vốn `E6` |
+|---|---|---|---|---|
+| **A · Training-Free Inference Control** | Bounded absolute-`K` (`K ≈ 128–256`) + visual logit debiasing (`−α log(K/K_0)`) hoặc gating theo tín hiệu nhẹ | `0` chi phí train; plug-in dùng ngay cho **`Smatched + Bal + MSD-3B/7B`**; bảo toàn Top-20% `d_t`; overhead `0–2%` | Khó vượt xa `Ret1%/Cut` thêm `>=5%` chỉ trên `Smatched` 3B vì `Full+debias` mới đạt `1.596` vs `Cut 1.593` | Thắng về **robustness đa-checkpoint / đa-kiến trúc**; cần kiểm tra thêm trên `Bal` & `MSD` |
+| **B · Visual-Length-Invariant Draft Training** | Fine-tune draft với prior debiasing (`−α log(K/K_0)`) + phơi nhiễm đa độ dài `L` + ưu tiên text history / tăng cường depth 2–5 | Xử lý tận gốc `p_V` tăng qua tầng và cải thiện conditional acc depth 2–5 (`76% → 42%`); giữ `0%` overhead runtime | Tốn GPU train; phải chứng minh không giảm chất lượng ở `3K` và giữ `100%` parity `Stream 1` | **Cơ hội cao nhất** để vượt hẳn `τ >= 3.82` (`>=5–10%` nhanh hơn `Ret1%/Cut`) |
+| **C · Hybrid (Plug-in + Lightweight Calibration)** | Kết hợp `K` cố định nhỏ + `α` calibration ở inference (cho zero-shot transfer sang `Bal`/`MSD-7B`) + fine-tune ngắn/adapter nhẹ trên draft 3B | Giữ được câu chuyện plug-in tổng quát **và** tạo cú hích tốc độ thật trên benchmark chính | Hai thành phần → cần ablation sạch tách đóng góp từng phần | Cân bằng giữa **tính tổng quát** và **hiệu năng hệ thống** |
+
+### 7.4 Bốn Câu hỏi Cần Chốt với Co-Authors Trước khi Triển khai `R6-C1`
+1. **Định vị Method:** Nhắm **training-free plug-in** (Hướng A, nhấn mạnh tính phổ quát `DFlash + MSD`, `3B + 7B`) hay **training-aware draft** (Hướng B/C, nhắm vượt rõ rệt `ms/tok` của `Ret1%/Cut`)?
+2. **Tiêu chí thắng chính (Primary Win Metric):** Đánh giá thắng trên **chỉ `Smatched` 3B** (rất chật trước `Ret1%/Cut`), hay **trung bình & worst-case qua `Smatched + Bal + MSD-3B/7B`** (cộng bảo toàn Top-20% `d_t`)?
+3. **Phạm vi đo hệ thống cho bảng Method:** Có cần bổ sung latency thực `batch=1` cho **`DFlash-Bal` (trên `Video-MME`)**, **`7B`**, hoặc một GPU thứ hai (`A100/H100`) khi chạy `R6-C1` không?
+4. **Cấu trúc Appendix:** Giữ nguyên **`E5` (sign flip)**, **`E4` (clean negative)**, **`E7` (clean negative)** trong Appendix như đã khóa ở Decision Gate, hay rút gọn bớt?

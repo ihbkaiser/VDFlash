@@ -149,6 +149,102 @@ def _build_unified_tables() -> tuple[dict[str, Any], dict[str, Any]]:
             d = str(it.get("duration", "unknown"))
             batch_durs[d] = batch_durs.get(d, 0) + 1
 
+    # Additional verified on-disk evidence (0 GPU):
+    # 1. DFlash-Bal 25K (K256 vs Cut/Ret10/Full) on both VDC R5 and Video-MME R6
+    r5_a1_25 = pd.read_parquet(R5_DIR / "f2_a1_25k.parquet")
+    r5_ins = pd.read_parquet(R5_DIR / "f2_instr.parquet")
+    r6_a1_25 = pd.read_parquet(R6_DIR / "f2_a1_25k.parquet")
+
+    def _bal_25k_summary(df_a1: pd.DataFrame, df_ins: pd.DataFrame, ret_arm: str) -> dict[str, Any]:
+        b_k256 = df_a1[(df_a1["model"] == "DFlash-Bal") & (df_a1["arm"] == "K256")]
+        b_ins = df_ins[df_ins["model"] == "DFlash-Bal"]
+        out: dict[str, Any] = {
+            "K256_anchor": float(b_k256["accepted_prefix"].mean()),
+            "K256_vid": _vid_mean(b_k256),
+        }
+        for arm_lbl, arm_key in (("Cut", "Cut"), ("Ret10", ret_arm), ("Full", "Full")):
+            sub = b_ins[b_ins["arm"] == arm_key]
+            out[f"{arm_lbl}_anchor"] = float(sub["accepted_prefix"].mean())
+            out[f"{arm_lbl}_vid"] = _vid_mean(sub)
+        return out
+
+    bal_25k_vdc = _bal_25k_summary(r5_a1_25, r5_ins, "Ret10")
+    bal_25k_vmme = _bal_25k_summary(r6_a1_25, f2_ins, "r10%")
+
+    # 2. A1b exact L_A vs L_C mismatch on Video-MME R6
+    r6_a1b = pd.read_parquet(R6_DIR / "f3_a1b.parquet")
+    r6_13c = pd.read_parquet(R6_DIR / "f3_a1_13k.parquet")
+    la_s = r6_a1b.groupby("sample_id")["L_actual"].mean()
+    lc_s = r6_13c.groupby("sample_id")["L_actual"].mean()
+    lj = pd.concat([la_s.rename("LA"), lc_s.rename("LC")], axis=1).dropna()
+    rel_pct = (lj["LA"] - lj["LC"]).abs() / lj["LC"].clip(lower=1.0) * 100.0
+    a1b_l_mismatch_r6 = {
+        "n_videos": int(len(lj)),
+        "exact_match_count": int((lj["LA"] == lj["LC"]).sum()),
+        "mean_LA": float(lj["LA"].mean()),
+        "mean_LC": float(lj["LC"].mean()),
+        "rel_diff_pct_mean": float(rel_pct.mean()),
+        "rel_diff_pct_median": float(rel_pct.median()),
+        "rel_diff_pct_max": float(rel_pct.max()),
+    }
+
+    # 3. E2 Layer-0 vs All-Layer (3-layer mean) d_h & p_v depth amplification on Full 25K
+    def _layer0_vs_all(df_ins: pd.DataFrame) -> dict[str, dict[str, float]]:
+        req_cols = ["d_h_l0", "d_h_mean", "p_v_l0", "p_v_mean"]
+        if not set(req_cols).issubset(df_ins.columns):
+            return {}
+        sub = df_ins[df_ins["arm"] == "Full"]
+        out: dict[str, dict[str, float]] = {}
+        for m, g in sub.groupby("model"):
+            out[str(m)] = {c: float(g[c].mean()) for c in req_cols}
+        return out
+
+    layer0_vdc = _layer0_vs_all(r5_ins)
+    layer0_vmme = _layer0_vs_all(f2_ins)
+
+    # 4. E3 A4 TF512 - Cut 10,000x video-paired bootstrap CI on Video-MME R6
+    tf_s = f2_a4[f2_a4["iso_policy"] == "TextFirst"].groupby("sample_id")["accepted_prefix"].mean()
+    ct_s = f2_ins[(f2_ins["model"] == "DFlash-Smatched") & (f2_ins["arm"] == "Cut")].groupby("sample_id")["accepted_prefix"].mean()
+    d_tf_cut = (tf_s - ct_s).dropna().to_numpy(dtype=np.float64)
+    rng_tc = np.random.default_rng(20261219)
+    bm_tc = d_tf_cut[rng_tc.integers(0, d_tf_cut.size, size=(10000, d_tf_cut.size))].mean(axis=1)
+    a4_tf_minus_cut_r6 = {
+        "n": int(d_tf_cut.size),
+        "mean": float(d_tf_cut.mean()),
+        "sd": float(d_tf_cut.std(ddof=1)),
+        "ci_lo": float(np.quantile(bm_tc, 0.025)),
+        "ci_hi": float(np.quantile(bm_tc, 0.975)),
+    }
+
+    # 5. E6 Video-MME Stream 2 run-weighted parity, n_tokens, and first_divergence stats
+    e6_rows_r6 = [json.loads(ln) for ln in (R6_DIR / "e6_stream2_profile.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    e6_df_r6 = pd.DataFrame(e6_rows_r6)
+    e6_div_r6: dict[str, Any] = {}
+    for arm, grp in e6_df_r6.groupby("arm"):
+        pos_list = [
+            int(x["pos"])
+            for x in grp["first_divergence"]
+            if isinstance(x, dict) and "pos" in x and x["pos"] is not None
+        ]
+        e6_div_r6[str(arm)] = {
+            "n_runs": int(len(grp)),
+            "n_tokens_mean": float(grp["n_tokens"].mean()),
+            "run_weighted_exact_parity": float(grp["exact_parity"].mean()),
+            "n_diverged_runs": int(len(pos_list)),
+            "median_first_div_pos": float(np.median(pos_list)) if pos_list else None,
+        }
+
+    # 6. VDC R5 DFlash-Bal G63 latency reference (from Appendix_E5.grid_means)
+    bal_g63_ref = {
+        row["vis_cond"]: {
+            "tau_effective": float(row["tau_effective"]),
+            "ms_per_token": float(row["ms_per_token"]),
+            "exact_parity_rate": float(row["exact_parity_rate"]),
+        }
+        for row in r5_tables["Appendix_E5"]["grid_means"]
+        if row["model"] == "DFlash-Bal" and row["mode"] == "G63"
+    }
+
     tables: dict[str, Any] = {
         "schema_version": "FINAL_v2.2_R5_R6_unified_tables_v1",
         "r6_cohort": {
@@ -187,6 +283,7 @@ def _build_unified_tables() -> tuple[dict[str, Any], dict[str, Any]]:
                 "lobo_mae_ratio": r5_tables["E1"]["lobo_mae_ratio"],
                 "cell_table": r5_tables["E1"]["cell_table"],
                 "a1b_A_minus_C": r5_tables["E1"]["a1b_A_minus_C_approx_budget"],
+                "bal_25k_k256": bal_25k_vdc,
             },
             "videomme_r6": {
                 "n_videos": 100,
@@ -194,6 +291,8 @@ def _build_unified_tables() -> tuple[dict[str, Any], dict[str, Any]]:
                 "cell_table": e1_cells.to_dict("records"),
                 "arm_means_by_budget": r6_sc["E1_arm_means_by_budget"],
                 "a1b_A_minus_C": r6_sc["E1_a1b_24f_hi_minus_48f_lo"],
+                "a1b_L_mismatch": a1b_l_mismatch_r6,
+                "bal_25k_k256": bal_25k_vmme,
             },
         },
         "E2": {
@@ -203,6 +302,7 @@ def _build_unified_tables() -> tuple[dict[str, Any], dict[str, Any]]:
                 "DFlash-Bal": r5_tables["E2"]["DFlash-Bal"],
                 "bias_curve": r5_tables["E2"]["bias_curve"],
                 "smatched_cut_ref": r5_tables["E2"]["smatched_cut_ref"],
+                "full_layer0_vs_all": layer0_vdc,
                 "MSD_d5_raw_means": r5_tables["E2"]["MSD_d5_raw_means"],
                 "MSD_d5_2x2": r5_tables["E2"]["MSD_d5_2x2"],
             },
@@ -212,6 +312,7 @@ def _build_unified_tables() -> tuple[dict[str, Any], dict[str, Any]]:
                 "h2a_test": r6_sc["H2a_e2_dflash_smatched"],
                 "bias_curve": bias_curve_r6,
                 "smatched_cut_ref": sm_cut_anchor_r6,
+                "full_layer0_vs_all": layer0_vmme,
             },
             "x7_msd_3b_7b": r6_sc["E2_x7_msd_3b_7b"],
             "h2b_msd7b_13k": r6_sc["H2b_x7_msd7b_13k"],
@@ -225,6 +326,7 @@ def _build_unified_tables() -> tuple[dict[str, Any], dict[str, Any]]:
                 "a5_raw_means_vid": a5_raw_r6,
                 "a5_means_anchor": r6_sc["E3_a5_means"],
                 "h3b_a4_TF_minus_VH": r6_sc["H3b_e3_a4_TF_minus_VH"],
+                "a4_TF512_minus_Cut": a4_tf_minus_cut_r6,
                 "a4_raw_means": a4_raw_r6,
                 "t1_dt_slot1_quantiles": r6_sc["T1_dt_slot1_quantiles"],
                 "t1_dt_mean15_quantiles": r6_sc["T1_dt_mean15_quantiles"],
@@ -233,8 +335,10 @@ def _build_unified_tables() -> tuple[dict[str, Any], dict[str, Any]]:
         },
         "E6": {
             "vdc_r5": r5_tables["E6"],
+            "vdc_r5_bal_g63_ref": bal_g63_ref,
             "videomme_r6_stream1_mcq": r6_sc["E6_stream1_official_mcq"],
             "videomme_r6_stream2_long_decode": r6_sc["E6_stream2_long_decode"],
+            "videomme_r6_stream2_divergence": e6_div_r6,
             "videomme_r6_stream2_breakeven": r6_sc["E6_stream2_breakeven"],
             "r5_parity_bf16_verdict": r5_parity["verdict"],
         },
