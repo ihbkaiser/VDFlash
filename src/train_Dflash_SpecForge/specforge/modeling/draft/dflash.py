@@ -291,16 +291,20 @@ class Qwen3DFlashAttention(nn.Module):
         q = self.q_proj(hidden_states)
         q = q.view(bsz, q_len, -1, self.head_dim)
         q = self.q_norm(q).transpose(1, 2)
-        k_ctx = self.k_proj(target_hidden)
         k_noise = self.k_proj(hidden_states)
-        v_ctx = self.v_proj(target_hidden)
         v_noise = self.v_proj(hidden_states)
-        k = torch.cat([k_ctx, k_noise], dim=1).view(
-            bsz, ctx_len + q_len, -1, self.head_dim
-        )
-        v = torch.cat([v_ctx, v_noise], dim=1).view(
-            bsz, ctx_len + q_len, -1, self.head_dim
-        )
+        if ctx_len > 0:
+            k_ctx = self.k_proj(target_hidden)
+            v_ctx = self.v_proj(target_hidden)
+            k = torch.cat([k_ctx, k_noise], dim=1).view(
+                bsz, ctx_len + q_len, -1, self.head_dim
+            )
+            v = torch.cat([v_ctx, v_noise], dim=1).view(
+                bsz, ctx_len + q_len, -1, self.head_dim
+            )
+        else:
+            k = k_noise.view(bsz, q_len, -1, self.head_dim)
+            v = v_noise.view(bsz, q_len, -1, self.head_dim)
         k = self.k_norm(k).transpose(1, 2)
         v = v.transpose(1, 2)
         cos, sin = position_embeddings
@@ -339,8 +343,132 @@ class Qwen3DFlashAttention(nn.Module):
                 attention_mask = torch.cat(
                     (mask_context, attention_mask[..., context_length:]), dim=-1
                 )
+
+        # Optional non-mutating post-projection KV view override (e.g. V0, SwapV, SwapKV).
+        kv_override_fn = getattr(self, "kv_override_fn", None)
+        if kv_override_fn is not None:
+            k, v = kv_override_fn(self.layer_idx, k, v, int(q_len))
+
+        # Optional visual logit debiasing: (vis_positions_or_bool_mask, bias_value).
+        visual_logit_bias = getattr(self, "visual_logit_bias", None)
+        bias_additive_mask: Optional[torch.Tensor] = None
+        if visual_logit_bias is not None:
+            vis_spec, bias_val = visual_logit_bias
+            kv_len_cur = int(k.shape[-2])
+            bias_vec = torch.zeros((1, 1, 1, kv_len_cur), dtype=torch.float32, device=q.device)
+            if torch.is_tensor(vis_spec) and vis_spec.dtype == torch.bool:
+                bias_vec[..., vis_spec.to(device=q.device)] = float(bias_val)
+            else:
+                vis_idx_t = torch.as_tensor(vis_spec, dtype=torch.long, device=q.device)
+                if vis_idx_t.numel() > 0:
+                    bias_vec[..., vis_idx_t] = float(bias_val)
+            bias_additive_mask = bias_vec
+
+        # Optional exact FP32 dilution diagnostics (D_h, p_V, fixed-Q o_V0=(1-p_V)o_Mask).
+        dilution_stats_sink = getattr(self, "dilution_stats_sink", None)
+        dilution_vis_mask = getattr(self, "dilution_vis_mask", None)
+        if dilution_stats_sink is not None and dilution_vis_mask is not None:
+            vm = dilution_vis_mask.to(device=q.device, dtype=torch.bool)
+            if vm.ndim != 1 or int(vm.shape[0]) != int(k.shape[-2]):
+                raise ValueError(
+                    f"dilution_vis_mask shape {tuple(vm.shape)} does not match kv_len={int(k.shape[-2])}"
+                )
+            vis_pos_d = torch.nonzero(vm, as_tuple=False).flatten()
+            nv_pos_d = torch.nonzero(~vm, as_tuple=False).flatten()
+            d_h_list: list[float] = []
+            p_v_list: list[float] = []
+            max_err = 0.0
+            n_heads = int(q.shape[1])
+            g = self.num_key_value_groups
+            for h_idx in range(n_heads):
+                kv_h = h_idx // g
+                q_h = q[0, h_idx].float()  # [Q, D]
+                k_h = k[0, kv_h].float()  # [K, D]
+                v_h = v[0, kv_h].float()  # [K, D]
+                scores_h = torch.matmul(q_h, k_h.transpose(-2, -1)) * self.scaling
+                if bias_additive_mask is not None:
+                    scores_h = scores_h + bias_additive_mask[0, 0]
+                if attention_mask is not None and torch.is_tensor(attention_mask):
+                    am = attention_mask
+                    if am.ndim == 4:
+                        am_h = am[0, 0 if am.shape[1] == 1 else h_idx]
+                    elif am.ndim == 3:
+                        am_h = am[0]
+                    else:
+                        am_h = am
+                    am_h = am_h.to(device=scores_h.device)
+                    if am_h.dtype == torch.bool:
+                        scores_h = scores_h.masked_fill(~am_h, float("-inf"))
+                    else:
+                        scores_h = scores_h + am_h.float()
+                if vis_pos_d.numel() > 0 and nv_pos_d.numel() > 0:
+                    lse_v = torch.logsumexp(scores_h.index_select(-1, vis_pos_d), dim=-1)
+                    lse_nv = torch.logsumexp(scores_h.index_select(-1, nv_pos_d), dim=-1)
+                    d_h_vec = lse_v - lse_nv
+                    p_v_vec = torch.sigmoid(d_h_vec)
+                    d_h_list.extend(d_h_vec.tolist())
+                    p_v_list.extend(p_v_vec.tolist())
+                    w_full = torch.softmax(scores_h, dim=-1)
+                    scores_mask = scores_h.clone()
+                    scores_mask[:, vis_pos_d] = float("-inf")
+                    w_mask = torch.softmax(scores_mask, dim=-1)
+                    o_mask = torch.matmul(w_mask, v_h)
+                    v_zero = v_h.clone()
+                    v_zero[vis_pos_d] = 0.0
+                    o_v0 = torch.matmul(w_full, v_zero)
+                    err_h = float((o_v0 - (1.0 - p_v_vec.unsqueeze(-1)) * o_mask).abs().max().item())
+                    if err_h > max_err:
+                        max_err = err_h
+                elif vis_pos_d.numel() > 0:
+                    d_h_list.extend([float("inf")] * int(q_len))
+                    p_v_list.extend([1.0] * int(q_len))
+                else:
+                    d_h_list.extend([float("-inf")] * int(q_len))
+                    p_v_list.extend([0.0] * int(q_len))
+            dh_t = torch.tensor(d_h_list, dtype=torch.float32)
+            pv_t = torch.tensor(p_v_list, dtype=torch.float32)
+            finite_dh = dh_t[torch.isfinite(dh_t)]
+            dilution_stats_sink.append(
+                {
+                    "layer_idx": int(self.layer_idx),
+                    "n_vis": int(vis_pos_d.numel()),
+                    "n_nonvis": int(nv_pos_d.numel()),
+                    "d_h_mean": float(finite_dh.mean().item()) if finite_dh.numel() else float("nan"),
+                    "d_h_std": float(finite_dh.std(unbiased=False).item()) if finite_dh.numel() else float("nan"),
+                    "d_h_median": float(finite_dh.median().item()) if finite_dh.numel() else float("nan"),
+                    "p_v_mean": float(pv_t.mean().item()),
+                    "p_v_std": float(pv_t.std(unbiased=False).item()),
+                    "p_v_median": float(pv_t.median().item()),
+                    "max_abs_err": float(max_err),
+                }
+            )
+
         valid_queries = None
-        if self.config._attn_implementation == "flex_attention":
+        if bias_additive_mask is not None:
+            bias_q = bias_additive_mask.to(dtype=q.dtype)
+            if attention_mask is None:
+                merged_mask = bias_q
+            elif torch.is_tensor(attention_mask):
+                am = attention_mask.to(device=q.device)
+                if am.dtype == torch.bool:
+                    add_m = torch.zeros_like(am, dtype=q.dtype).masked_fill(~am, torch.finfo(q.dtype).min)
+                    merged_mask = add_m + bias_q
+                else:
+                    merged_mask = am.to(dtype=q.dtype) + bias_q
+            else:
+                merged_mask = bias_q
+            k_rep = k.repeat_interleave(self.num_key_value_groups, dim=1) if self.num_key_value_groups > 1 else k
+            v_rep = v.repeat_interleave(self.num_key_value_groups, dim=1) if self.num_key_value_groups > 1 else v
+            attn_output = torch.nn.functional.scaled_dot_product_attention(
+                q,
+                k_rep,
+                v_rep,
+                attn_mask=merged_mask,
+                dropout_p=0.0 if not self.training else self.attention_dropout,
+                scale=self.scaling,
+            ).transpose(1, 2)
+            attn_weights = None
+        elif self.config._attn_implementation == "flex_attention":
             kernel_options = dict(kwargs.pop("kernel_options", None) or {})
             backend = flex_attention_backend()
             if backend is not None:
@@ -615,6 +743,12 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         target_hidden: torch.Tensor,
         visual_token_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if target_hidden.shape[1] == 0:
+            return target_hidden.new_empty(
+                target_hidden.shape[0],
+                0,
+                self.config.hidden_size,
+            )
         if (
             self.conditioning_type != "modality_specific"
             or self.projector_type == "shared_linear"
@@ -819,12 +953,21 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         position_ids: Optional[torch.LongTensor] = None,
         target_kwargs: Optional[dict] = None,
         visual_retention: Optional[float] = None,
+        visual_keep_k: Optional[int] = None,
+        iso_kv_budget: Optional[int] = None,
+        iso_kv_policy: Optional[str] = None,
         visual_selector: str = "temporal_spatial",
         profile_timing: bool = False,
         zero_visual: bool = False,
+        context_keep_callback: Optional[Any] = None,
+        log_depth_diagnostics: bool = False,
     ):
-        if zero_visual and visual_retention is not None:
-            raise ValueError("Zero keeps all visual positions and cannot be combined with retention")
+        if zero_visual and (visual_retention is not None or visual_keep_k is not None or iso_kv_budget is not None):
+            raise ValueError("Zero keeps all visual positions and cannot be combined with retention/keep_k/iso_kv")
+        if sum(x is not None for x in (visual_retention, visual_keep_k, iso_kv_budget)) > 1:
+            raise ValueError("Specify at most one of visual_retention, visual_keep_k, or iso_kv_budget")
+        if iso_kv_budget is not None and iso_kv_policy is None:
+            iso_kv_policy = "TextFirst"
         self.eval()
         num_input_tokens = input_ids.shape[1]
         max_length = num_input_tokens + max_new_tokens
@@ -856,8 +999,11 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
 
         target_prefill_time = None
         visual_selection_time = 0.0
+        draft_gather_time = 0.0
+        draft_kv_read_bytes_total = 0
         draft_timers = []
         verifier_timers = []
+        depth_diagnostics: list[dict[str, Any]] = []
 
         block_size = self.block_size
         if input_ids.shape[0] != 1:
@@ -949,11 +1095,14 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         draft_prompt_positions = None
         retained_context_count = num_input_tokens
         visual_context_counts = None
-        if visual_retention is not None or zero_visual:
+        iso_kv_state = None
+        if visual_retention is not None or visual_keep_k is not None or iso_kv_budget is not None or zero_visual:
             synchronize_target_device()
             selection_started = time.perf_counter()
-            from specforge.algorithms.common.dflash_self_distill import (
-                build_visual_context_keep_mask,
+            from src.infer.adaptive_visual_retention import (
+                build_dynamic_iso_kv_state,
+                select_visual_context_indices,
+                visual_selection_metadata,
             )
 
             visual_token_ids = set()
@@ -974,13 +1123,69 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
                         visual_token_ids.add(int(value))
             prompt_positions = position_ids[..., :num_input_tokens]
             sorted_visual_ids = sorted(visual_token_ids)
+            target_visual_mask = target_hidden_visual_mask
+            if target_visual_mask is None:
+                target_visual_mask = torch.zeros_like(input_ids, dtype=torch.bool)
+                for token_id in visual_token_ids:
+                    target_visual_mask |= input_ids == token_id
+            visual_positions_cpu = torch.nonzero(target_visual_mask[0], as_tuple=False).flatten().cpu()
             if zero_visual:
                 context_keep_mask = torch.ones_like(input_ids, dtype=torch.bool)
+                draft_prompt_positions = torch.nonzero(context_keep_mask[0], as_tuple=False).flatten()
+                kept_visual_cpu = visual_positions_cpu
+            elif iso_kv_budget is not None:
+                iso_kv_state = build_dynamic_iso_kv_state(
+                    context_length=num_input_tokens,
+                    visual_positions=visual_positions_cpu,
+                    position_ids=prompt_positions.cpu(),
+                    iso_budget=int(iso_kv_budget),
+                    iso_policy=str(iso_kv_policy or "TextFirst"),
+                )
+                draft_prompt_positions = iso_kv_state["prompt_keep_indices"].to(target_device)
+                context_keep_mask = torch.zeros_like(input_ids, dtype=torch.bool)
+                context_keep_mask[0, draft_prompt_positions] = True
+                kept_visual_cpu = iso_kv_state["kept_vis_max"]
+            elif visual_keep_k is not None:
+                if visual_selector == "temporal_spatial":
+                    draft_prompt_positions = select_visual_context_indices(
+                        context_length=num_input_tokens,
+                        visual_positions=visual_positions_cpu,
+                        position_ids=prompt_positions.cpu(),
+                        keep_visual_count=int(visual_keep_k),
+                    ).to(target_device)
+                    context_keep_mask = torch.zeros_like(input_ids, dtype=torch.bool)
+                    context_keep_mask[0, draft_prompt_positions] = True
+                    kept_visual_cpu = torch.nonzero(
+                        target_visual_mask[0] & context_keep_mask[0], as_tuple=False
+                    ).flatten().cpu()
+                else:
+                    raise ValueError(f"visual_keep_k requires temporal_spatial selector, got {visual_selector}")
             elif visual_retention == 0.0:
                 context_keep_mask = torch.ones_like(input_ids, dtype=torch.bool)
                 for token_id in sorted_visual_ids:
                     context_keep_mask &= input_ids != int(token_id)
+                draft_prompt_positions = torch.nonzero(context_keep_mask[0], as_tuple=False).flatten()
+                kept_visual_cpu = visual_positions_cpu[:0]
+            elif float(visual_retention) >= 1.0:
+                context_keep_mask = torch.ones_like(input_ids, dtype=torch.bool)
+                draft_prompt_positions = torch.nonzero(context_keep_mask[0], as_tuple=False).flatten()
+                kept_visual_cpu = visual_positions_cpu
+            elif visual_selector == "temporal_spatial":
+                draft_prompt_positions = select_visual_context_indices(
+                    context_length=num_input_tokens,
+                    visual_positions=visual_positions_cpu,
+                    position_ids=prompt_positions.cpu(),
+                    retention=float(visual_retention),
+                ).to(target_device)
+                context_keep_mask = torch.zeros_like(input_ids, dtype=torch.bool)
+                context_keep_mask[0, draft_prompt_positions] = True
+                kept_visual_cpu = torch.nonzero(
+                    target_visual_mask[0] & context_keep_mask[0], as_tuple=False
+                ).flatten().cpu()
             else:
+                from specforge.algorithms.common.dflash_self_distill import (
+                    build_visual_context_keep_mask,
+                )
                 context_keep_mask = build_visual_context_keep_mask(
                     input_ids,
                     prompt_positions,
@@ -988,18 +1193,17 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
                     retention=visual_retention,
                     selector=visual_selector,
                 )
-            draft_prompt_positions = torch.nonzero(
-                context_keep_mask[0], as_tuple=False
-            ).flatten()
+                draft_prompt_positions = torch.nonzero(
+                    context_keep_mask[0], as_tuple=False
+                ).flatten()
+                kept_visual_cpu = torch.nonzero(
+                    target_visual_mask[0] & context_keep_mask[0], as_tuple=False
+                ).flatten().cpu()
             retained_context_count = int(draft_prompt_positions.numel())
-            target_visual_mask = target_hidden_visual_mask
-            if target_visual_mask is None:
-                target_visual_mask = torch.zeros_like(input_ids, dtype=torch.bool)
-                for token_id in visual_token_ids:
-                    target_visual_mask |= input_ids == token_id
             visual_total = int(target_visual_mask.sum().item())
-            visual_retained = int(
-                (target_visual_mask & context_keep_mask).sum().item()
+            visual_retained = int(kept_visual_cpu.numel())
+            sel_meta = visual_selection_metadata(
+                kept_visual_cpu, prompt_positions.cpu(), num_input_tokens
             )
             visual_context_counts = {
                 "visual_tokens_total": visual_total,
@@ -1007,6 +1211,7 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
                 "visual_retention_actual": (
                     visual_retained / visual_total if visual_total else 1.0
                 ),
+                **sel_meta,
             }
             if zero_visual:
                 if not visual_total:
@@ -1087,16 +1292,55 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
                     ...,
                     past_key_values_draft.get_seq_length() : start + block_size,
                 ]
-            draft_started = start_device_timer()
-            draft_hidden = self(
-                target_hidden=draft_context_hidden,
-                visual_token_mask=draft_context_visual_mask,
-                noise_embedding=noise_embedding,
-                position_ids=draft_position_ids,
-                past_key_values=past_key_values_draft,
-                use_cache=True,
-                is_causal=False,
+            draft_cache_len_pre = (
+                retained_context_count + start - num_input_tokens
+                if draft_prompt_positions is not None
+                else start
             )
+            keep_idx = None
+            gather_t0 = time.perf_counter()
+            if iso_kv_state is not None:
+                from src.infer.adaptive_visual_retention import select_dynamic_iso_kv_indices
+                keep_idx, _kv_v, _kv_t = select_dynamic_iso_kv_indices(
+                    iso_kv_state,
+                    gen_count=start - num_input_tokens,
+                    device=target_device,
+                )
+            elif context_keep_callback is not None:
+                keep_idx = context_keep_callback(
+                    retained_context_count,
+                    start - num_input_tokens,
+                    draft_cache_len_pre,
+                )
+            if keep_idx is not None or iso_kv_state is not None or context_keep_callback is not None:
+                draft_gather_time += time.perf_counter() - gather_t0
+            active_kv_tokens = int(keep_idx.numel()) if keep_idx is not None else int(draft_cache_len_pre)
+            elem_bytes = int(noise_embedding.element_size())
+            n_draft_layers = len(self.layers)
+            n_kv_heads = int(getattr(self.config, "num_key_value_heads", 0))
+            h_dim = int(getattr(self.config, "head_dim", self.config.hidden_size // self.config.num_attention_heads))
+            draft_kv_read_bytes_total += active_kv_tokens * n_draft_layers * 2 * n_kv_heads * h_dim * elem_bytes
+
+            draft_started = start_device_timer()
+            if keep_idx is not None:
+                for layer in self.layers:
+                    if getattr(layer, "self_attn", None) is not None:
+                        layer.self_attn.context_keep_indices = keep_idx
+            try:
+                draft_hidden = self(
+                    target_hidden=draft_context_hidden,
+                    visual_token_mask=draft_context_visual_mask,
+                    noise_embedding=noise_embedding,
+                    position_ids=draft_position_ids,
+                    past_key_values=past_key_values_draft,
+                    use_cache=True,
+                    is_causal=False,
+                )
+            finally:
+                if keep_idx is not None:
+                    for layer in self.layers:
+                        if getattr(layer, "self_attn", None) is not None:
+                            layer.self_attn.context_keep_indices = None
             draft_kv_bytes_peak = max(
                 draft_kv_bytes_peak, _cache_tensor_bytes(past_key_values_draft)
             )
@@ -1106,11 +1350,12 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
                 else start
             )
             past_key_values_draft.crop(draft_cache_length)
-            block_output_ids[:, 1:] = self._sample_draft_tokens(
+            draft_logits_round = self._compute_draft_logits(
                 target,
                 draft_hidden,
                 block_output_ids,
             )
+            block_output_ids[:, 1:] = sample(draft_logits_round)
             draft_timers.append(stop_device_timer(draft_started))
 
             verifier_started = start_device_timer()
@@ -1133,6 +1378,34 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
                 .item()
             )
             verifier_timers.append(stop_device_timer(verifier_started))
+            if log_depth_diagnostics:
+                if acceptance_length < proposal_capacity:
+                    rej_d = int(acceptance_length) + 1
+                    bonus_tok = int(posterior[0, acceptance_length].item())
+                    dl_row = draft_logits_round[0, rej_d - 1].float()
+                    rej_rank = int((dl_row > dl_row[bonus_tok]).sum().item())
+                    vp = output.logits[0, acceptance_length].float().softmax(dim=-1)
+                    top2_v = torch.topk(vp, k=2).values
+                    v_margin = float((top2_v[0] - top2_v[1]).item())
+                    rej_cause = "out_of_topk" if rej_rank >= 1 else "unexpected_match"
+                else:
+                    rej_d = None
+                    rej_rank = None
+                    v_margin = None
+                    rej_cause = "full_block_accepted"
+                depth_diagnostics.append(
+                    {
+                        "round": len(accepted_draft_lengths),
+                        "accepted_depth": int(acceptance_length),
+                        "first_reject_depth": rej_d,
+                        "verified_nodes": int(block_size),
+                        "nodes_per_depth": [1] * int(proposal_capacity),
+                        "reject_token_draft_rank": rej_rank,
+                        "reject_cause": rej_cause,
+                        "verifier_margin_at_reject": v_margin,
+                        "active_draft_kv_tokens": active_kv_tokens,
+                    }
+                )
             output_ids[:, start : start + acceptance_length + 1] = block_output_ids[
                 :, : acceptance_length + 1
             ]
@@ -1239,6 +1512,7 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
             "tau_effective": mean_effective,
             "target_prefill_time_s": target_prefill_time,
             "visual_selection_time_s": visual_selection_time,
+            "draft_gather_time_s": draft_gather_time,
             "draft_forward_time_s": draft_forward_time,
             "target_verifier_time_s": target_verifier_time,
             "speculative_decode_time_s": speculative_decode_time,
@@ -1247,6 +1521,23 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
             ),
             "target_kv_bytes_peak": target_kv_bytes_peak,
             "draft_kv_bytes_peak": draft_kv_bytes_peak,
+            "draft_kv_resident_bytes": _cache_tensor_bytes(past_key_values_draft),
+            "draft_kv_read_bytes_total": int(draft_kv_read_bytes_total),
+            "cuda_peak_allocated_bytes": (
+                int(torch.cuda.max_memory_allocated(target_device))
+                if target_device.type == "cuda"
+                else 0
+            ),
+            "cuda_peak_reserved_bytes": (
+                int(torch.cuda.max_memory_reserved(target_device))
+                if target_device.type == "cuda"
+                else 0
+            ),
+            **(
+                {"depth_diagnostics": depth_diagnostics}
+                if log_depth_diagnostics
+                else {}
+            ),
             **(visual_context_counts or {}),
         }
 

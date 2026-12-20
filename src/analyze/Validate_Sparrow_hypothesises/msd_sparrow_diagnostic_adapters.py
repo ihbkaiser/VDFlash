@@ -199,9 +199,16 @@ def _capture_target_hidden_layers(
         norm_mod = getattr(norm, "norm", None) if norm is not None else getattr(getattr(target, "model", target), "norm", None)
 
         if capture_embed:
+            # Attach embed hook as fallback for unit-test mocks, and layer-0 pre-hook
+            # so real Qwen2.5-VL captures post-vision-scatter hidden_states[0].
             handles.append(
                 embed.register_forward_hook(
-                    lambda _m, _i, out: buf.__setitem__("first", out.detach())
+                    lambda _m, _i, out: buf.setdefault("first", out.detach())
+                )
+            )
+            handles.append(
+                lm_layers[0].register_forward_pre_hook(
+                    lambda _m, args: buf.__setitem__("first", args[0].detach())
                 )
             )
         if capture_mid_layer_idx is not None:
@@ -1234,6 +1241,17 @@ def _crop_cache(cache: DynamicCache, length: int) -> None:
         cache._seen_tokens = length
 
 
+def msd_shifted_visual_mask(visual_mask: torch.Tensor) -> torch.Tensor:
+    """Return the 1-token left-shifted visual mask aligned to MSD fused prefill inputs."""
+    return torch.cat(
+        [
+            visual_mask[:, 1:],
+            torch.zeros((visual_mask.shape[0], 1), dtype=torch.bool, device=visual_mask.device),
+        ],
+        dim=1,
+    )
+
+
 class MSDSpecAdapter(_BaseTreeDraftAdapter):
     """Adapter for MSD-Qwen2.5VL-3B-Instruct 1/3/5-layer tree drafters."""
 
@@ -1276,9 +1294,7 @@ class MSDSpecAdapter(_BaseTreeDraftAdapter):
             target_first_h = target_embed(input_ids)
         anchor_emb = target_embed(anchor)
         shifted_embeds = torch.cat([target_first_h[:, 1:, :], anchor_emb], dim=1)
-        shifted_vis_mask = torch.cat(
-            [visual_mask[:, 1:], torch.zeros((1, 1), dtype=torch.bool, device=device)], dim=1
-        )
+        shifted_vis_mask = msd_shifted_visual_mask(visual_mask)
         draft_dtype = self.draft.fusion_projection.weight.dtype
         keep_cond = target_last_h.index_select(1, keep_pos).to(draft_dtype)
         keep_next = shifted_embeds.index_select(1, keep_pos).to(draft_dtype)
@@ -1309,18 +1325,39 @@ class MSDSpecAdapter(_BaseTreeDraftAdapter):
         position_ids: torch.Tensor,
         past_key_values: DynamicCache,
         sub_mask: torch.Tensor | None = None,
+        key_block_mask: torch.Tensor | None = None,
+        query_is_visual: torch.Tensor | None = None,
+        zero_value_indices: torch.Tensor | None = None,
+        chunk_size: int = 2048,
     ) -> torch.Tensor:
         q_len = int(hidden_states.shape[1])
-        if sub_mask is None and q_len > 2048:
-            buf = [
-                self._layer_forward_cached(
-                    hidden_states[:, start : min(q_len, start + 2048), :],
-                    position_ids=position_ids[..., start : min(q_len, start + 2048)],
-                    past_key_values=past_key_values,
-                    sub_mask=None,
+        if sub_mask is None and q_len > chunk_size:
+            past_start = int(past_key_values.get_seq_length())
+            buf = []
+            for start in range(0, q_len, chunk_size):
+                end = min(q_len, start + chunk_size)
+                c_kbm = (
+                    key_block_mask[: past_start + end]
+                    if key_block_mask is not None
+                    else None
                 )
-                for start in range(0, q_len, 2048)
-            ]
+                c_qvis = (
+                    query_is_visual[start:end]
+                    if query_is_visual is not None
+                    else None
+                )
+                buf.append(
+                    self._layer_forward_cached(
+                        hidden_states[:, start:end, :],
+                        position_ids=position_ids[..., start:end],
+                        past_key_values=past_key_values,
+                        sub_mask=None,
+                        key_block_mask=c_kbm,
+                        query_is_visual=c_qvis,
+                        zero_value_indices=zero_value_indices,
+                        chunk_size=chunk_size,
+                    )
+                )
             return torch.cat(buf, dim=1)
 
         out = hidden_states
@@ -1336,23 +1373,39 @@ class MSDSpecAdapter(_BaseTreeDraftAdapter):
             q = q * cos + _rotate_half(q) * sin
             k = k * cos + _rotate_half(k) * sin
             k, v = past_key_values.update(k, v, layer_idx)
-            kv_len = k.shape[2]
+            keep_idx = getattr(self, "context_keep_indices", None)
+            if keep_idx is not None and k.shape[2] > q_len:
+                prefix_len = int(k.shape[2]) - q_len
+                sel = keep_idx.to(device=k.device, dtype=torch.long)
+                k = torch.cat((k[:, :, :prefix_len, :].index_select(2, sel), k[:, :, prefix_len:, :]), dim=2)
+                v = torch.cat((v[:, :, :prefix_len, :].index_select(2, sel), v[:, :, prefix_len:, :]), dim=2)
+            # Non-mutating post-projection V0 intervention (e.g. MSD FV0).
+            if zero_value_indices is not None and zero_value_indices.numel() > 0:
+                zv = zero_value_indices.to(device=v.device, dtype=torch.long)
+                zv = zv[zv < int(v.shape[2])]
+                if zv.numel() > 0:
+                    v_view = v.clone()
+                    v_view[:, :, zv, :] = 0
+                else:
+                    v_view = v
+            else:
+                v_view = v
+            kv_len = int(k.shape[2])
             g = attn.num_heads // attn.num_key_value_heads
             k_rep = k.repeat_interleave(g, dim=1) if g > 1 else k
-            v_rep = v.repeat_interleave(g, dim=1) if g > 1 else v
+            v_rep = v_view.repeat_interleave(g, dim=1) if g > 1 else v_view
+            has_block_mask = (
+                key_block_mask is not None
+                and bool(key_block_mask[:kv_len].any().item())
+            )
             if sub_mask is not None:
                 prefix_len = kv_len - sub_mask.shape[-1]
                 full_mask = torch.cat(
                     [torch.ones((1, 1, q_len, prefix_len), dtype=torch.bool, device=q.device), sub_mask],
                     dim=-1,
                 )
-                att = F.scaled_dot_product_attention(
-                    q, k_rep, v_rep, attn_mask=full_mask, scale=1.0 / math.sqrt(attn.head_dim)
-                )
-            elif kv_len == q_len:
-                att = F.scaled_dot_product_attention(
-                    q, k_rep, v_rep, attn_mask=None, is_causal=(q_len > 1), scale=1.0 / math.sqrt(attn.head_dim)
-                )
+            elif kv_len == q_len and not has_block_mask:
+                full_mask = None
             else:
                 past_len = kv_len - q_len
                 sub_causal = torch.tril(torch.ones((1, 1, q_len, q_len), dtype=torch.bool, device=q.device))
@@ -1360,6 +1413,28 @@ class MSDSpecAdapter(_BaseTreeDraftAdapter):
                     [torch.ones((1, 1, q_len, past_len), dtype=torch.bool, device=q.device), sub_causal],
                     dim=-1,
                 )
+            if has_block_mask:
+                kbm = key_block_mask[:kv_len].to(device=q.device, dtype=torch.bool)
+                if query_is_visual is None:
+                    q_nonvis = torch.ones(q_len, dtype=torch.bool, device=q.device)
+                else:
+                    q_nonvis = ~query_is_visual[:q_len].to(device=q.device, dtype=torch.bool)
+                # Block visual keys across BOTH prior prefix and current chunk for non-visual queries only.
+                block_2d = q_nonvis.unsqueeze(-1) & kbm.unsqueeze(0)
+                full_mask = full_mask & (~block_2d.view(1, 1, q_len, kv_len))
+                # Ensure no row is entirely masked (e.g., defensive self-key guard for visual-only rows).
+                empty_rows = ~full_mask.any(dim=-1, keepdim=True)
+                if bool(empty_rows.any().item()):
+                    past_len = kv_len - q_len
+                    q_idx = torch.arange(q_len, device=q.device)
+                    safe_self = torch.zeros_like(full_mask)
+                    safe_self[:, :, q_idx, past_len + q_idx] = True
+                    full_mask = full_mask | (empty_rows & safe_self)
+            if full_mask is None:
+                att = F.scaled_dot_product_attention(
+                    q, k_rep, v_rep, attn_mask=None, is_causal=(q_len > 1), scale=1.0 / math.sqrt(attn.head_dim)
+                )
+            else:
                 att = F.scaled_dot_product_attention(
                     q, k_rep, v_rep, attn_mask=full_mask, scale=1.0 / math.sqrt(attn.head_dim)
                 )
@@ -1537,6 +1612,12 @@ class SparrowSpecAdapter(_BaseTreeDraftAdapter):
         cos, sin = attn.rotary_emb(v, seq_len=kv_seq_len)
         q, k = apply_rotary_pos_emb(q, k, cos, sin, position_ids)
         k, v = past_key_values.update(k, v, 0)
+        keep_idx = getattr(self, "context_keep_indices", None)
+        if keep_idx is not None and k.shape[2] > q_len:
+            prefix_len = int(k.shape[2]) - q_len
+            sel = keep_idx.to(device=k.device, dtype=torch.long)
+            k = torch.cat((k[:, :, :prefix_len, :].index_select(2, sel), k[:, :, prefix_len:, :]), dim=2)
+            v = torch.cat((v[:, :, :prefix_len, :].index_select(2, sel), v[:, :, prefix_len:, :]), dim=2)
         kv_len = k.shape[2]
         k_rep = repeat_kv(k, attn.num_key_value_groups)
         v_rep = repeat_kv(v, attn.num_key_value_groups)

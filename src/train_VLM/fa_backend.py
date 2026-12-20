@@ -30,6 +30,23 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 VDFLASH_FA_NAME = "vdflash_fa"
+VDFLASH_FA_STATS: dict[str, int] = {
+    "split_kv_tree": 0,
+    "split_kv_linear": 0,
+    "sdpa_flash_unmasked": 0,
+    "sdpa_fallback": 0,
+}
+
+
+def reset_vdflash_fa_stats() -> None:
+    """Reset module-level ``vdflash_fa`` kernel dispatch counters."""
+    for key in VDFLASH_FA_STATS:
+        VDFLASH_FA_STATS[key] = 0
+
+
+def get_vdflash_fa_stats() -> dict[str, int]:
+    """Return a snapshot of ``vdflash_fa`` kernel dispatch counters."""
+    return dict(VDFLASH_FA_STATS)
 
 
 @functools.lru_cache(maxsize=64)
@@ -126,6 +143,7 @@ def vdflash_fa_forward(
         sub_mask = trimmed_mask[:, :, :, k_past:]
         if sub_mask.dtype != torch.bool:
             sub_mask = sub_mask == 0
+        VDFLASH_FA_STATS["split_kv_tree"] += 1
         return _split_kv_flash_attention(
             query, key, value, sub_mask, dropout=dropout, scaling=scaling
         )
@@ -133,6 +151,7 @@ def vdflash_fa_forward(
     # Unmasked paths (Prefill Q==K, AR Decode Q==1, Linear Verify Q>1, Draft is_causal=False)
     if attention_mask is None and query.is_cuda:
         if q_len == 1 or (not causal_flag) or (k_past == 0):
+            VDFLASH_FA_STATS["sdpa_flash_unmasked"] += 1
             with sdpa_kernel(
                 [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION]
             ):
@@ -149,12 +168,14 @@ def vdflash_fa_forward(
             return out.transpose(1, 2).contiguous(), None
         # Linear causal verification (Q > 1, K_past > 0, no 4D mask needed)
         if bsz == 1:
+            VDFLASH_FA_STATS["split_kv_linear"] += 1
             sub_mask = _cached_tril_mask(q_len, str(query.device))
             return _split_kv_flash_attention(
                 query, key, value, sub_mask, dropout=dropout, scaling=scaling
             )
 
     # General fallback (CPU, padded 2D/4D batch, or K_past==0 with explicit 4D mask)
+    VDFLASH_FA_STATS["sdpa_fallback"] += 1
     sdpa_kwargs: dict[str, Any] = {}
     if n_heads != n_kv_heads:
         if attention_mask is None:
@@ -222,8 +243,11 @@ def apply_attn_implementation(model: Any, attn_implementation: str) -> str:
 
 __all__ = [
     "VDFLASH_FA_NAME",
+    "VDFLASH_FA_STATS",
     "apply_attn_implementation",
+    "get_vdflash_fa_stats",
     "register_vdflash_fa",
+    "reset_vdflash_fa_stats",
     "resolve_attn_implementation",
     "vdflash_fa_forward",
 ]

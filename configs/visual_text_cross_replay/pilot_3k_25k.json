@@ -1,0 +1,125 @@
+{
+  "run_id": "vt_cross_pilot_3k_25k",
+  "target_model": "Qwen/Qwen2.5-VL-3B-Instruct",
+  "manifest": "dataset/VideoDetailCaption/test.jsonl",
+  "video_root": "dataset/VideoDetailCaption",
+  "calibration": "results/adaptive_retention_collection_20261120/calibration/calibration.jsonl",
+  "cohort_selection": "results/adaptive_retention_collection_20261120/calibration/cohort_selection.json",
+  "trajectory_pairs_dir": "results/adaptive_retention_collection_20261120/replay/pairs",
+  "output_dir": "results/visual_text_cross_replay_pilot",
+  "budgets": [3000, 25000],
+  "sample_limit": 10,
+  "anchor_stride": 4,
+  "max_new_tokens": 256,
+  "dtype": "bf16",
+  "target_attention": "sdpa",
+  "draft_attention": "sdpa",
+  "video_reader": "decord",
+  "min_free_gib": 5.0,
+  "free_running_limit": 10,
+  "free_running_budgets": [3000, 25000],
+  "free_running_attention": "vdflash_fa",
+  "model_groups": {
+    "group_a_dflash_dspark": [
+      {
+        "name": "DFlash-Bal",
+        "checkpoint": "dataset/qwen25vl-3b-depth1-depth3/qwen25vl-3b-dflash-llava68k-h32-depth3-latest/training_state.pt",
+        "draft_config": "configs/dflash_configs/balanced.json",
+        "grid_mode": "full",
+        "include_zero_visual": true,
+        "include_iso_kv": true
+      },
+      {
+        "name": "DFlash-Smatched",
+        "checkpoint": "artifacts/outputs-sparrow-dflash-3b/outputs/phase2/qwen25vl-3b-dflash-llava68k-sparrow-smatched-depth3/qwen25vl-3b-dflash-llava68k-sparrow-smatched-depth3-step6372/training_state.pt",
+        "draft_config": "configs/dflash_configs/balanced.json",
+        "grid_mode": "full",
+        "include_zero_visual": true,
+        "include_iso_kv": true
+      },
+      {
+        "name": "DFlash-E2",
+        "checkpoint": "artifacts/sparrow-version2/checkpoints/phase2/qwen25vl-3b-dflash-llava68k-sparrow-version2-sparrow-e2-d3/qwen25vl-3b-dflash-llava68k-sparrow-version2-sparrow-e2-d3-step6372/training_state.pt",
+        "draft_config": "artifacts/sparrow-version2/configs/qwen2.5-vl-3b-sparrow-e2.json",
+        "grid_mode": "full",
+        "include_zero_visual": true,
+        "include_iso_kv": true
+      },
+      {
+        "name": "DFlash-V10",
+        "checkpoint": "artifacts/ihbkaiser_qwen25vl-3b-msd-checkpoints/extracted/visual10-1593-b200-batch4-accumfix-latest/training_state.pt",
+        "draft_config": "configs/dflash_configs/balanced.json",
+        "grid_mode": "full",
+        "include_zero_visual": true,
+        "include_iso_kv": true
+      },
+      {
+        "name": "DSpark-Bal",
+        "checkpoint": "artifacts/dspark-followup/training_state.pt",
+        "draft_config": "configs/dspark_configs/balanced.json",
+        "grid_mode": "full",
+        "include_zero_visual": false,
+        "include_iso_kv": true
+      }
+    ],
+    "group_b_msd_sparrow": [
+      {
+        "name": "MSD-d1",
+        "checkpoint": "checkpoints/MSD-Sparrow-Qwen2.5-VL-3B-Instruct/msd/export/MSD-Qwen2.5VL-3B-Instruct-d1",
+        "draft_config": "checkpoints/MSD-Sparrow-Qwen2.5-VL-3B-Instruct/msd/export/MSD-Qwen2.5VL-3B-Instruct-d1/config.json",
+        "grid_mode": "full"
+      },
+      {
+        "name": "MSD-d3",
+        "checkpoint": "checkpoints/MSD-Sparrow-Qwen2.5-VL-3B-Instruct/msd/export/MSD-Qwen2.5VL-3B-Instruct-d3",
+        "draft_config": "checkpoints/MSD-Sparrow-Qwen2.5-VL-3B-Instruct/msd/export/MSD-Qwen2.5VL-3B-Instruct-d3/config.json",
+        "grid_mode": "core"
+      },
+      {
+        "name": "MSD-d5",
+        "checkpoint": "checkpoints/MSD-Sparrow-Qwen2.5-VL-3B-Instruct/msd/export/MSD-Qwen2.5VL-3B-Instruct-d5",
+        "draft_config": "checkpoints/MSD-Sparrow-Qwen2.5-VL-3B-Instruct/msd/export/MSD-Qwen2.5VL-3B-Instruct-d5/config.json",
+        "grid_mode": "core"
+      },
+      {
+        "name": "Sparrow-3B",
+        "checkpoint": "checkpoints/MSD-Sparrow-Qwen2.5-VL-3B-Instruct/sparrow/export/Sparrow-Qwen2.5-VL-3B-Instruct",
+        "draft_config": "checkpoints/MSD-Sparrow-Qwen2.5-VL-3B-Instruct/sparrow/export/Sparrow-Qwen2.5-VL-3B-Instruct/config.json",
+        "grid_mode": "full"
+      }
+    ],
+    "group_c_vispec": [
+      {
+        "name": "ViSpec-3B",
+        "checkpoint": "artifacts/ViSpec-Qwen2.5-VL-3B-Instruct",
+        "draft_config": "artifacts/ViSpec-Qwen2.5-VL-3B-Instruct/config.json",
+        "grid_mode": "core"
+      }
+    ]
+  },
+  "free_running_models": [
+    {
+      "name": "DFlash-Bal",
+      "type": "dflash",
+      "checkpoint": "dataset/qwen25vl-3b-depth1-depth3/qwen25vl-3b-dflash-llava68k-h32-depth3-latest/training_state.pt",
+      "draft_config": "configs/dflash_configs/balanced.json"
+    },
+    {
+      "name": "DFlash-E2",
+      "type": "dflash",
+      "checkpoint": "artifacts/sparrow-version2/checkpoints/phase2/qwen25vl-3b-dflash-llava68k-sparrow-version2-sparrow-e2-d3/qwen25vl-3b-dflash-llava68k-sparrow-version2-sparrow-e2-d3-step6372/training_state.pt",
+      "draft_config": "artifacts/sparrow-version2/configs/qwen2.5-vl-3b-sparrow-e2.json"
+    },
+    {
+      "name": "DFlash-V10",
+      "type": "dflash",
+      "checkpoint": "artifacts/ihbkaiser_qwen25vl-3b-msd-checkpoints/extracted/visual10-1593-b200-batch4-accumfix-latest/training_state.pt",
+      "draft_config": "configs/dflash_configs/balanced.json"
+    },
+    {
+      "name": "ViSpec-3B",
+      "type": "vispec",
+      "checkpoint": "artifacts/ViSpec-Qwen2.5-VL-3B-Instruct"
+    }
+  ]
+}

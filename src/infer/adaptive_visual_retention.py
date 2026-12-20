@@ -13,6 +13,7 @@ from torch import nn
 RETENTION_LEVELS = (0.0, 0.1, 0.25, 0.5, 1.0)
 ROUTER_FORMAT_VERSION = 1
 SIDE_FEATURE_SIZE = 5
+SELECTOR_VERSION = "adaptive_visual_retention_nested_center_out_v1"
 
 
 class AdaptiveVisualRetentionClassifier(nn.Module):
@@ -179,21 +180,19 @@ def _position_coordinates(
     return positions[:, :context_length].index_select(1, visual_positions)
 
 
-def _select_temporal_spatial(
+def _visual_nested_order(
     visual_positions: torch.Tensor,
     coordinates: torch.Tensor | None,
-    keep_count: int,
 ) -> torch.Tensor:
+    """Return the full center-out nested visual ordering (unsorted)."""
     visual_count = int(visual_positions.numel())
-    if keep_count >= visual_count:
-        return visual_positions
-    if keep_count <= 0:
+    if visual_count == 0:
         return visual_positions[:0]
     if coordinates is None:
         ordered_offsets = _center_out_order(visual_count)
         return visual_positions.index_select(
-            0, torch.tensor(ordered_offsets[:keep_count], dtype=torch.long)
-        ).sort().values
+            0, torch.tensor(ordered_offsets, dtype=torch.long)
+        )
 
     temporal_ids, group_ids = torch.unique(
         coordinates[0], sorted=True, return_inverse=True
@@ -237,12 +236,189 @@ def _select_temporal_spatial(
         for group_index in group_order:
             if spatial_rank < len(group_offsets[group_index]):
                 ordered_offsets.append(group_offsets[group_index][spatial_rank])
-    selected = visual_positions.index_select(
-        0, torch.tensor(ordered_offsets[:keep_count], dtype=torch.long)
+    ordered = visual_positions.index_select(
+        0, torch.tensor(ordered_offsets, dtype=torch.long)
     )
+    if ordered.numel() != visual_count or torch.unique(ordered).numel() != visual_count:
+        raise RuntimeError("temporal/spatial selector did not produce a full visual permutation")
+    return ordered
+
+
+def _select_temporal_spatial(
+    visual_positions: torch.Tensor,
+    coordinates: torch.Tensor | None,
+    keep_count: int,
+    *,
+    precomputed_order: torch.Tensor | None = None,
+) -> torch.Tensor:
+    visual_count = int(visual_positions.numel())
+    if keep_count >= visual_count:
+        return visual_positions
+    if keep_count <= 0:
+        return visual_positions[:0]
+    order = (
+        precomputed_order
+        if precomputed_order is not None
+        else _visual_nested_order(visual_positions, coordinates)
+    )
+    selected = order[:keep_count]
     if selected.numel() != keep_count or torch.unique(selected).numel() != keep_count:
         raise RuntimeError("temporal/spatial selector did not return the exact visual quota")
     return selected.sort().values
+
+
+def build_visual_nested_order(
+    *,
+    context_length: int,
+    visual_positions: torch.Tensor | Sequence[int],
+    position_ids: torch.Tensor | None,
+) -> torch.Tensor:
+    """Compute the canonical nested center-out visual order once per (video, layout)."""
+    if context_length <= 0:
+        raise ValueError("context_length must be positive")
+    visual = torch.as_tensor(visual_positions, dtype=torch.long).detach().cpu()
+    if visual.ndim != 1 or torch.unique(visual).numel() != visual.numel():
+        raise ValueError("visual_positions must be a unique one-dimensional index list")
+    if visual.numel() and (int(visual.min()) < 0 or int(visual.max()) >= context_length):
+        raise ValueError("visual_positions are outside the context")
+    visual = visual.sort().values
+    coordinates = _position_coordinates(position_ids, context_length, visual)
+    return _visual_nested_order(visual, coordinates)
+
+
+def visual_selection_metadata(
+    kept_visual: torch.Tensor | Sequence[int],
+    position_ids: torch.Tensor | None,
+    context_length: int,
+) -> dict[str, Any]:
+    """Return canonical audit hashes for a retained visual index subset."""
+    import hashlib
+
+    kept = torch.as_tensor(kept_visual, dtype=torch.long).detach().cpu().sort().values
+    idx_bytes = b"".join(int(v).to_bytes(8, "big", signed=False) for v in kept.tolist())
+    index_hash = hashlib.sha256(idx_bytes).hexdigest()
+    if position_ids is not None and kept.numel() > 0:
+        coords = _position_coordinates(position_ids, context_length, kept)
+        coord_bytes = coords.contiguous().to(torch.int64).numpy().tobytes()
+        coord_hash = hashlib.sha256(coord_bytes).hexdigest()
+    elif position_ids is not None:
+        coord_hash = hashlib.sha256(b"").hexdigest()
+    else:
+        coord_hash = "none"
+    return {
+        "kept_vis": int(kept.numel()),
+        "index_hash": index_hash,
+        "coord_hash": coord_hash,
+        "selector_version": SELECTOR_VERSION,
+    }
+
+
+def build_dynamic_iso_kv_state(
+    *,
+    context_length: int,
+    visual_positions: torch.Tensor | Sequence[int],
+    position_ids: torch.Tensor | None,
+    iso_budget: int,
+    iso_policy: str = "TextFirst",
+) -> dict[str, Any]:
+    """Build compacted prompt state for exact per-round dynamic Iso-KV selection.
+
+    Exploits prefix nesting of ``build_visual_nested_order`` so compacting the
+    prompt once to ``prompt_text U order[:K_max]`` yields identical retained KV
+    rows to selecting from the full prompt on every decode round.
+    """
+    if iso_budget <= 0:
+        raise ValueError(f"iso_budget must be positive, got {iso_budget}")
+    if iso_policy not in ("TextFirst", "Balanced", "VisualHeavy", "TextOnly"):
+        raise ValueError(f"Unsupported Iso-KV policy: {iso_policy}")
+    visual = torch.as_tensor(visual_positions, dtype=torch.long).detach().cpu()
+    if visual.ndim != 1 or torch.unique(visual).numel() != visual.numel():
+        raise ValueError("visual_positions must be a unique one-dimensional index list")
+    visual = visual.sort().values
+    is_vis = torch.zeros(context_length, dtype=torch.bool)
+    if visual.numel():
+        is_vis[visual] = True
+    prompt_text_idx = torch.nonzero(~is_vis, as_tuple=False).flatten()
+    prompt_text_count = int(prompt_text_idx.numel())
+    max_vis_needed = 0 if iso_policy == "TextOnly" else max(0, int(iso_budget) - prompt_text_count)
+    nested_order = (
+        build_visual_nested_order(
+            context_length=context_length,
+            visual_positions=visual,
+            position_ids=position_ids,
+        )
+        if max_vis_needed > 0 and visual.numel() > 0
+        else visual[:0]
+    )
+    k_max = min(int(visual.numel()), max_vis_needed)
+    kept_vis_max = nested_order[:k_max].sort().values
+    prompt_keep_indices = torch.cat((kept_vis_max, prompt_text_idx), dim=0).sort().values
+    orig_to_compact = {int(orig): new_i for new_i, orig in enumerate(prompt_keep_indices.tolist())}
+    compacted_vis_order = torch.tensor(
+        [orig_to_compact[int(orig)] for orig in nested_order[:k_max].tolist()],
+        dtype=torch.long,
+    )
+    compacted_prompt_text = torch.tensor(
+        [orig_to_compact[int(orig)] for orig in prompt_text_idx.tolist()],
+        dtype=torch.long,
+    )
+    return {
+        "iso_budget": int(iso_budget),
+        "iso_policy": iso_policy,
+        "prompt_keep_indices": prompt_keep_indices,
+        "kept_vis_max": kept_vis_max,
+        "compacted_vis_order": compacted_vis_order,
+        "compacted_prompt_text": compacted_prompt_text,
+        "retained_prompt_count": int(prompt_keep_indices.numel()),
+        "visual_total": int(visual.numel()),
+    }
+
+
+def select_dynamic_iso_kv_indices(
+    state: dict[str, Any],
+    *,
+    gen_count: int,
+    device: torch.device | str | None = None,
+) -> tuple[torch.Tensor, int, int]:
+    """Return active compacted KV indices matching ``build_iso_kv_context_indices``."""
+    budget = int(state["iso_budget"])
+    policy = str(state["iso_policy"])
+    retained_prompt = int(state["retained_prompt_count"])
+    comp_text: torch.Tensor = state["compacted_prompt_text"]
+    comp_vis_order: torch.Tensor = state["compacted_vis_order"]
+    gen_idx = torch.arange(retained_prompt, retained_prompt + max(0, int(gen_count)), dtype=torch.long)
+
+    if policy == "TextFirst":
+        text_idx = torch.cat((comp_text, gen_idx), dim=0)
+        if int(text_idx.numel()) > budget:
+            text_idx = text_idx[-budget:]
+        rem_vis = max(0, budget - int(text_idx.numel()))
+    elif policy == "Balanced":
+        kept_gen = gen_idx[-32:] if gen_idx.numel() > 0 else gen_idx[:0]
+        text_idx = torch.cat((comp_text, kept_gen), dim=0)
+        if int(text_idx.numel()) > budget:
+            text_idx = text_idx[-budget:]
+        rem_vis = max(0, budget - int(text_idx.numel()))
+    elif policy == "VisualHeavy":
+        kept_gen = gen_idx[-8:] if gen_idx.numel() > 0 else gen_idx[:0]
+        text_idx = torch.cat((comp_text, kept_gen), dim=0)
+        if int(text_idx.numel()) > budget:
+            text_idx = text_idx[-budget:]
+        rem_vis = max(0, budget - int(text_idx.numel()))
+    elif policy == "TextOnly":
+        text_idx = torch.cat((comp_text, gen_idx), dim=0)
+        if int(text_idx.numel()) > budget:
+            text_idx = text_idx[-budget:]
+        rem_vis = 0
+    else:
+        raise ValueError(f"Unsupported Iso-KV policy: {policy}")
+
+    vis_keep = min(int(comp_vis_order.numel()), rem_vis)
+    kept_vis = comp_vis_order[:vis_keep]
+    combined = torch.cat((kept_vis, text_idx), dim=0).sort().values
+    if device is not None:
+        combined = combined.to(device=device)
+    return combined, int(kept_vis.numel()), int(text_idx.numel())
 
 
 def _center_out_order(count: int) -> list[int]:
@@ -270,22 +446,39 @@ def select_visual_context_indices(
     context_length: int,
     visual_positions: torch.Tensor | Sequence[int],
     position_ids: torch.Tensor | None,
-    retention: float,
+    retention: float | None = None,
+    keep_visual_count: int | None = None,
+    precomputed_order: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Keep all text context and a temporal/spatial sample of visual rows."""
     if context_length <= 0:
         raise ValueError("context_length must be positive")
-    if not 0.0 <= retention <= 1.0:
-        raise ValueError("retention must be within [0, 1]")
+    if keep_visual_count is not None:
+        if isinstance(keep_visual_count, bool) or int(keep_visual_count) != keep_visual_count:
+            raise ValueError("keep_visual_count must be an integer")
+        if int(keep_visual_count) < 0:
+            raise ValueError("keep_visual_count must be non-negative")
+    else:
+        if retention is None:
+            raise ValueError("Either retention or keep_visual_count must be provided")
+        if not 0.0 <= float(retention) <= 1.0:
+            raise ValueError("retention must be within [0, 1]")
     visual = torch.as_tensor(visual_positions, dtype=torch.long).detach().cpu()
     if visual.ndim != 1 or torch.unique(visual).numel() != visual.numel():
         raise ValueError("visual_positions must be a unique one-dimensional index list")
     if visual.numel() and (int(visual.min()) < 0 or int(visual.max()) >= context_length):
         raise ValueError("visual_positions are outside the context")
     visual = visual.sort().values
-    keep_count = min(int(visual.numel()), math.ceil(retention * int(visual.numel())))
-    coordinates = _position_coordinates(position_ids, context_length, visual)
-    kept_visual = _select_temporal_spatial(visual, coordinates, keep_count)
+    if keep_visual_count is not None:
+        keep_count = min(int(visual.numel()), int(keep_visual_count))
+    else:
+        keep_count = min(int(visual.numel()), math.ceil(float(retention) * int(visual.numel())))
+    coordinates = None if precomputed_order is not None else _position_coordinates(
+        position_ids, context_length, visual
+    )
+    kept_visual = _select_temporal_spatial(
+        visual, coordinates, keep_count, precomputed_order=precomputed_order
+    )
 
     keep_mask = torch.ones(context_length, dtype=torch.bool)
     keep_mask[visual] = False
