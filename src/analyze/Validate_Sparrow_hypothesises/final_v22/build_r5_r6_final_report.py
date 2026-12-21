@@ -366,9 +366,9 @@ def _plot_fig6_e1_videomme(tables: dict[str, Any], e1_cells: pd.DataFrame) -> No
     fig.subplots_adjust(wspace=0.28)
 
     b_style = [
-        (3000, "3K (~3.0K tok)", C_TEAL, "o"),
-        (13000, "13K_C (~11.7K tok)", C_ORANGE, "s"),
-        (25000, "25K (~24.3K tok)", C_BLUE, "^"),
+        (3000, "3K (~3.0K vis tok)", C_TEAL, "o"),
+        (13000, "12K (~11.7K vis tok)", C_ORANGE, "s"),
+        (25000, "25K (~24.3K vis tok)", C_BLUE, "^"),
     ]
 
     # (a) tau vs log10(K+1)
@@ -395,7 +395,7 @@ def _plot_fig6_e1_videomme(tables: dict[str, Any], e1_cells: pd.DataFrame) -> No
     dtau_r = lobo["pop_dtau_centered"]["ratio"]
     ax.text(
         0.03, 0.05,
-        f"R5-matched LOBO:\n  MAE(logK)/MAE(%)\n  τ:  {tau_r:.3f}\n  Δτ: {dtau_r:.3f}\n(VDC R5: 0.695)",
+        f"Cross-Budget LOBO Ratio\n  MAE(log K) / MAE(r%):\n  τ:  {tau_r:.3f}  |  Δτ: {dtau_r:.3f}\n(VideoDetailCaption: 0.695)",
         transform=ax.transAxes,
         fontsize=8.0,
         bbox=dict(boxstyle="round,pad=0.3", facecolor="#ebf5fb", edgecolor=C_BLUE),
@@ -425,10 +425,10 @@ def _plot_fig6_e1_videomme(tables: dict[str, Any], e1_cells: pd.DataFrame) -> No
     ax.set_xticks(x)
     ax.set_xticklabels(arms, rotation=24, ha="right", fontsize=8.6)
     ax.set_ylabel("Paired Drift  Δτ(25K) − Δτ(3K)")
-    ax.set_title("(c) Spline-Free Cross-Budget Drift")
+    ax.set_title("(c) Paired Drift Across 8× Length (25K − 3K)")
     ax.set_ylim(-0.62, 0.19)
 
-    fig.suptitle("Insight E1 (Video-MME R6, N=100, DFlash-Smatched): Absolute K-Law Replication Across 8× Token Range", fontweight="bold", y=1.03)
+    fig.suptitle("Finding 1 (Video-MME, N=100, DFlash-Smatched): Acceptance Drops with Absolute Visual Tokens K, Not Ratio r%", fontweight="bold", y=1.03)
     fig.savefig(FIG_DIR / "fig6_r6_e1_klaw_videomme.png")
     plt.close(fig)
 
@@ -441,7 +441,7 @@ def _plot_fig7_e2_mechanism_msd(tables: dict[str, Any]) -> None:
     ax = axes[0]
     e2r = tables["E2"]["videomme_r6"]["dflash_contrasts"]
     keys = ["mask_minus_v0_full", "ret10_minus_swapv", "swapv_minus_v0_ret10", "swapkv_minus_swapv"]
-    lbls = ["Mask −\nV0_Full", "Ret10 −\nSwapV", "SwapV −\nV0_Ret10", "SwapKV −\nSwapV"]
+    lbls = ["No-Vis −\n(V=0, Full)", "Real 10% −\nSwap-V", "Swap-V −\n(V=0, 10%)", "Swap-KV −\nSwap-V"]
     x = np.arange(len(keys))
     w = 0.36
     sm = e2r["DFlash-Smatched"]
@@ -459,11 +459,10 @@ def _plot_fig7_e2_mechanism_msd(tables: dict[str, Any]) -> None:
         fmt="none", ecolor="black", capsize=3.0, linewidth=1.0,
     )
     ax.axhline(0.0, color="black", linewidth=0.9)
-    ax.axhline(0.10, color=C_RED, linestyle="--", linewidth=1.1, label="H2a gate (+0.10)")
     ax.set_xticks(x)
     ax.set_xticklabels(lbls, fontsize=8.3)
     ax.set_ylabel("Δτ (video-paired, 95% CI)")
-    ax.set_title("(a) DFlash 25K Contrasts (Video-MME)")
+    ax.set_title("(a) KV Interventions (DFlash, 25K, Video-MME)")
     ax.set_ylim(-0.12, 0.68)
     ax.legend(fontsize=7.9, loc="upper right")
 
@@ -473,20 +472,20 @@ def _plot_fig7_e2_mechanism_msd(tables: dict[str, Any]) -> None:
     bc6 = pd.DataFrame(tables["E2"]["videomme_r6"]["bias_curve"]).sort_values("alpha")
     cut5 = tables["E2"]["vdc_r5"]["smatched_cut_ref"]
     cut6 = tables["E2"]["videomme_r6"]["smatched_cut_ref"]
-    ax.plot(bc6["alpha"], bc6["accepted_prefix"], marker="o", linewidth=2.2, color=C_BLUE, label="Video-MME R6 (N=100)")
-    ax.axhline(cut6, color=C_BLUE, linestyle="--", linewidth=1.2, alpha=0.75, label=f"VMME Cut ({cut6:.3f})")
-    ax.plot(bc5["alpha"], bc5["accepted_prefix"], marker="s", linewidth=2.2, color=C_ORANGE, label="VDC R5 (N=25)")
-    ax.axhline(cut5, color=C_ORANGE, linestyle="--", linewidth=1.2, alpha=0.75, label=f"VDC Cut ({cut5:.3f})")
+    ax.plot(bc6["alpha"], bc6["accepted_prefix"], marker="o", linewidth=2.2, color=C_BLUE, label="Video-MME (N=100)")
+    ax.axhline(cut6, color=C_BLUE, linestyle="--", linewidth=1.2, alpha=0.75, label=f"Video-MME No-Vis ({cut6:.3f})")
+    ax.plot(bc5["alpha"], bc5["accepted_prefix"], marker="s", linewidth=2.2, color=C_ORANGE, label="VideoDetailCaption (N=25)")
+    ax.axhline(cut5, color=C_ORANGE, linestyle="--", linewidth=1.2, alpha=0.75, label=f"VDC No-Vis ({cut5:.3f})")
     ax.text(
         0.40, 0.14,
-        "p_V drops (α=0 → 1.5):\n  VMME: 0.637 → 0.017\n  VDC:  0.536 → 0.010\n(No visual keys dropped)",
+        "Visual attn mass p_V (α=0→1.5):\n  Video-MME: 63.7% → 1.7%\n  VDC:       53.6% → 1.0%\n(All 25K visual keys kept)",
         transform=ax.transAxes,
         fontsize=7.9,
         bbox=dict(boxstyle="round,pad=0.28", facecolor="#f4f6f7", edgecolor=C_GRAY),
     )
     ax.set_xlabel("Visual Logit Debiasing  α  (K₀ = 400)")
     ax.set_ylabel("Mean Accepted Prefix  τ  (Full 25K)")
-    ax.set_title("(b) Logit Debiasing Transfer")
+    ax.set_title("(b) Visual Logit Debiasing (Full 25K)")
     ax.set_ylim(0.84, 1.72)
     ax.legend(fontsize=7.6, loc="lower right", bbox_to_anchor=(1.0, 0.36))
 
@@ -495,16 +494,16 @@ def _plot_fig7_e2_mechanism_msd(tables: dict[str, Any]) -> None:
     m3_13 = tables["E2"]["x7_msd_3b_7b"]["msd_3b"]["13000"]
     m7_13 = tables["E2"]["x7_msd_3b_7b"]["msd_7b"]["13000"]
     ckeys = ["FM_minus_FF", "FM_minus_FV0", "MM_minus_FM", "MF_minus_FF", "interaction_2way"]
-    clbls = ["FM−FF\n(direct)", "FM−FV0\n(dilution)", "MM−FM\n(cache)", "MF−FF\n(cache@F)", "2-Way\nInter."]
+    clbls = ["Direct\n(Full→NoVis)", "Pure Dilut.\n(V=0→NoVis)", "Cache\nProp.", "Cache\n@Full", "2-Way\nInter."]
     xc = np.arange(len(ckeys))
     w = 0.36
-    ax.bar(xc - w / 2, [m3_13[k]["mean"] for k in ckeys], width=w, color=C_PURPLE, label="MSD-3B (d=5, 13K)")
+    ax.bar(xc - w / 2, [m3_13[k]["mean"] for k in ckeys], width=w, color=C_PURPLE, label="MSD-3B (5 layers, 12K)")
     ax.errorbar(
         xc - w / 2, [m3_13[k]["mean"] for k in ckeys],
         yerr=[[m3_13[k]["mean"] - m3_13[k]["ci_lo"] for k in ckeys], [m3_13[k]["ci_hi"] - m3_13[k]["mean"] for k in ckeys]],
         fmt="none", ecolor="black", capsize=2.8, linewidth=1.0,
     )
-    ax.bar(xc + w / 2, [m7_13[k]["mean"] for k in ckeys], width=w, color=C_RED, label="MSD-7B (d=1, 13K)")
+    ax.bar(xc + w / 2, [m7_13[k]["mean"] for k in ckeys], width=w, color=C_RED, label="MSD-7B (1 layer, 12K)")
     ax.errorbar(
         xc + w / 2, [m7_13[k]["mean"] for k in ckeys],
         yerr=[[m7_13[k]["mean"] - m7_13[k]["ci_lo"] for k in ckeys], [m7_13[k]["ci_hi"] - m7_13[k]["mean"] for k in ckeys]],
@@ -514,15 +513,14 @@ def _plot_fig7_e2_mechanism_msd(tables: dict[str, Any]) -> None:
     for idx_i in (2, 3, 4):
         ax.text(xc[idx_i] + w / 2, 0.02, "≡0", ha="center", va="bottom", fontsize=7.6, color=C_RED, fontweight="bold")
     ax.axhline(0.0, color="black", linewidth=0.9)
-    ax.axhline(0.10, color=C_GRAY, linestyle="--", linewidth=1.0, label="H2b gate (+0.10)")
     ax.set_xticks(xc)
     ax.set_xticklabels(clbls, fontsize=7.9)
     ax.set_ylabel("Δτ (M=20, 95% CI)")
-    ax.set_title("(c) X7 MSD-3B (d5) vs MSD-7B (d1)")
+    ax.set_title("(c) Cross-Arch & Scale: MSD-3B (5L) vs MSD-7B (1L)")
     ax.set_ylim(-0.08, 0.90)
     ax.legend(fontsize=7.7, loc="upper right")
 
-    fig.suptitle("Insight E2 (Mechanism): Softmax Dilution Transfers to Video-MME & 7B; Multi-Layer Cache Propagation Requires Depth > 1", fontweight="bold", y=1.03)
+    fig.suptitle("Finding 2 (Causal Mechanism): Softmax Dilution Transfers to Video-MME & 7B; Multi-Layer Cache Drift Needs Depth > 1", fontweight="bold", y=1.03)
     fig.savefig(FIG_DIR / "fig7_r6_e2_mechanism_msd_3b_7b.png")
     plt.close(fig)
 
@@ -536,20 +534,20 @@ def _plot_fig8_e3_allocation_t1(tables: dict[str, Any]) -> None:
     a4_5 = tables["E3"]["vdc_r5"]["A4_raw_means"]
     a4_6 = tables["E3"]["videomme_r6"]["a4_raw_means"]
     pols = ["VisualHeavy", "TextFirst", "Cut"]
-    plbls = ["VH512\n(Vis-Heavy)", "TF512\n(Text-First)", "Cut\n(K=0, uncap)"]
+    plbls = ["Visual-Heavy\n(512 tok)", "Text-First\n(512 tok)", "No-Visual\n(K=0)"]
     x = np.arange(len(pols))
     w = 0.36
     v5 = [a4_5[p]["accepted_prefix"] for p in pols]
     v6 = [a4_6[p]["accepted_prefix_vid"] for p in pols]
-    b1 = ax.bar(x - w / 2, v5, width=w, color=C_ORANGE, label="VDC R5 (N=25)")
-    b2 = ax.bar(x + w / 2, v6, width=w, color=C_BLUE, label="Video-MME R6 (N=100)")
+    b1 = ax.bar(x - w / 2, v5, width=w, color=C_ORANGE, label="VideoDetailCaption (N=25)")
+    b2 = ax.bar(x + w / 2, v6, width=w, color=C_BLUE, label="Video-MME (N=100)")
     for bars in (b1, b2):
         for bar in bars:
             h = bar.get_height()
             ax.text(bar.get_x() + bar.get_width() / 2, h + 0.02, f"{h:.2f}", ha="center", va="bottom", fontsize=7.6)
     ax.text(
         0.04, 0.80,
-        "TF−VH (int-K):\n  VDC:  +0.214\n  VMME: +0.494 (H3b✓)",
+        "Text-First − Visual-Heavy:\n  VDC:       +0.214\n  Video-MME: +0.494",
         transform=ax.transAxes,
         fontsize=7.8,
         bbox=dict(boxstyle="round,pad=0.25", facecolor="#ebf5fb", edgecolor=C_BLUE),
@@ -557,7 +555,7 @@ def _plot_fig8_e3_allocation_t1(tables: dict[str, Any]) -> None:
     ax.set_xticks(x)
     ax.set_xticklabels(plbls, fontsize=8.4)
     ax.set_ylabel("Mean Accepted Prefix  τ")
-    ax.set_title("(a) A4 Exact Int-K Iso-512")
+    ax.set_title("(a) Equal 512-Token Budget Allocation")
     ax.set_ylim(0.85, 1.88)
     ax.legend(fontsize=7.8, loc="lower right")
 
@@ -566,25 +564,25 @@ def _plot_fig8_e3_allocation_t1(tables: dict[str, Any]) -> None:
     a5_5 = tables["E3"]["vdc_r5"]["A5_raw_means"]
     a5_6 = tables["E3"]["videomme_r6"]["a5_raw_means_vid"]
     vorder = ["A", "S", "N", "G"]
-    vlbls = ["A\n(blank)", "S\n(swap)", "N\n(no-vis)", "G\n(real)"]
+    vlbls = ["Blank\nFrame", "Swapped\nVideo", "No\nVideo", "Real\nVideo"]
     xv = np.arange(len(vorder))
-    b1 = ax.bar(xv - w / 2, [a5_5[v] for v in vorder], width=w, color=C_ORANGE, label="VDC R5 (N=25)")
-    b2 = ax.bar(xv + w / 2, [a5_6[v] for v in vorder], width=w, color=C_BLUE, label="Video-MME R6 (N=100)")
+    b1 = ax.bar(xv - w / 2, [a5_5[v] for v in vorder], width=w, color=C_ORANGE, label="VideoDetailCaption (N=25)")
+    b2 = ax.bar(xv + w / 2, [a5_6[v] for v in vorder], width=w, color=C_BLUE, label="Video-MME (N=100)")
     for bars in (b1, b2):
         for bar in bars:
             h = bar.get_height()
             ax.text(bar.get_x() + bar.get_width() / 2, h + 0.015, f"{h:.2f}", ha="center", va="bottom", fontsize=7.5)
     ax.text(
         0.04, 0.80,
-        "G − S (Cut 25K):\n  VDC:  +0.153\n  VMME: +0.111 (p>0<1e-4)",
+        "Real − Swapped (DFlash-Bal, K=0):\n  VDC:       +0.153\n  Video-MME: +0.111 (p < 1e-4)",
         transform=ax.transAxes,
         fontsize=7.7,
         bbox=dict(boxstyle="round,pad=0.25", facecolor="#fef5e7", edgecolor=C_ORANGE),
     )
     ax.set_xticks(xv)
     ax.set_xticklabels(vlbls, fontsize=8.5)
-    ax.set_ylabel("Mean Accepted Prefix  τ  (Bal Cut)")
-    ax.set_title("(b) A5 Visual Info in H[T] (Cut 25K)")
+    ax.set_ylabel("Mean Accepted Prefix  τ  (Bal, K=0)")
+    ax.set_title("(b) Visual Signal Inside Text States (K=0)")
     ax.set_ylim(1.0, 1.80)
     ax.legend(fontsize=7.8, loc="lower right")
 
@@ -593,10 +591,10 @@ def _plot_fig8_e3_allocation_t1(tables: dict[str, Any]) -> None:
     s5 = tables["E3"]["vdc_r5"]["t1_stratified_boot"]
     s6 = tables["E3"]["videomme_r6"]["t1_dt_stratified_boot"]
     groups = [
-        ("Bal\nTop-20%", s5["top20_high_dt"]["Bal_Ret10_minus_SwapV"], s6["top20_high_dt"]["Bal_Ret10_minus_SwapV"]),
-        ("Bal\nBot-80%", s5["bottom80_low_dt"]["Bal_Ret10_minus_SwapV"], s6["bottom80_low_dt"]["Bal_Ret10_minus_SwapV"]),
-        ("Smatched\nTop-20%", s5["top20_high_dt"]["Smatched_Ret10_minus_SwapV"], s6["top20_high_dt"]["Smatched_Ret10_minus_SwapV"]),
-        ("Smatched\nBot-80%", s5["bottom80_low_dt"]["Smatched_Ret10_minus_SwapV"], s6["bottom80_low_dt"]["Smatched_Ret10_minus_SwapV"]),
+        ("Bal\nTop-20% d_t", s5["top20_high_dt"]["Bal_Ret10_minus_SwapV"], s6["top20_high_dt"]["Bal_Ret10_minus_SwapV"]),
+        ("Bal\nBot-80% d_t", s5["bottom80_low_dt"]["Bal_Ret10_minus_SwapV"], s6["bottom80_low_dt"]["Bal_Ret10_minus_SwapV"]),
+        ("Smatched\nTop-20% d_t", s5["top20_high_dt"]["Smatched_Ret10_minus_SwapV"], s6["top20_high_dt"]["Smatched_Ret10_minus_SwapV"]),
+        ("Smatched\nBot-80% d_t", s5["bottom80_low_dt"]["Smatched_Ret10_minus_SwapV"], s6["bottom80_low_dt"]["Smatched_Ret10_minus_SwapV"]),
     ]
     xg = np.arange(len(groups))
     m5 = [g[1]["mean"] for g in groups]
@@ -605,19 +603,19 @@ def _plot_fig8_e3_allocation_t1(tables: dict[str, Any]) -> None:
     m6 = [g[2]["mean"] for g in groups]
     e6_lo = [g[2]["mean"] - g[2]["ci_lo"] for g in groups]
     e6_hi = [g[2]["ci_hi"] - g[2]["mean"] for g in groups]
-    ax.bar(xg - w / 2, m5, width=w, color=C_ORANGE, label="VDC R5 (1,390 anc.)")
+    ax.bar(xg - w / 2, m5, width=w, color=C_ORANGE, label="VDC (1,390 pos.)")
     ax.errorbar(xg - w / 2, m5, yerr=[e5_lo, e5_hi], fmt="none", ecolor="black", capsize=2.8, linewidth=1.0)
-    ax.bar(xg + w / 2, m6, width=w, color=C_BLUE, label="Video-MME R6 (6,033 anc.)")
+    ax.bar(xg + w / 2, m6, width=w, color=C_BLUE, label="Video-MME (6,033 pos.)")
     ax.errorbar(xg + w / 2, m6, yerr=[e6_lo, e6_hi], fmt="none", ecolor="black", capsize=2.8, linewidth=1.0)
     ax.axhline(0.0, color="black", linewidth=0.9)
     ax.set_xticks(xg)
     ax.set_xticklabels([g[0] for g in groups], fontsize=8.3)
-    ax.set_ylabel("Δτ  (Ret10_real − SwapV)")
-    ax.set_title("(c) T1 d_t Heavy-Tail Stratification")
+    ax.set_ylabel("Δτ  (Real 10% − Swap-V)")
+    ax.set_title("(c) Visual Benefit by Token Sensitivity d_t")
     ax.set_ylim(-0.06, 0.34)
     ax.legend(fontsize=7.8, loc="upper right")
 
-    fig.suptitle("Insight E3 (Allocation & T1 Sensitivity): Text Priority & Heavy-Tail Visual Benefit Replicate Across Datasets", fontweight="bold", y=1.03)
+    fig.suptitle("Finding 3 (Budget Allocation & Visual Sensitivity): Text Priority Wins Globally, Visual Value Concentrates in Top-20% Tokens", fontweight="bold", y=1.03)
     fig.savefig(FIG_DIR / "fig8_r6_e3_allocation_t1_transfer.png")
     plt.close(fig)
 
@@ -640,14 +638,14 @@ def _plot_fig9_e6_dual_protocol(tables: dict[str, Any]) -> None:
     ax.bar(x1 + w1, lg, width=w1, color=C_ORANGE, label="Long (N=50)")
     ax.text(
         0.50, 0.87,
-        "100.0% Exact Token & Letter Parity\n(AR = Full = K256 = Ret1%, sdpa_fb = 0)",
+        "100.0% Exact Token & Answer Parity\n(AR = Full = K=256 = Ret 1%)",
         ha="center", va="center", transform=ax.transAxes, fontsize=7.9, fontweight="bold",
         bbox=dict(boxstyle="round,pad=0.28", facecolor="#e8f8f5", edgecolor=C_TEAL),
     )
     ax.set_xticks(x1)
-    ax.set_xticklabels(arms1, fontsize=8.8)
+    ax.set_xticklabels(["AR", "Full", "K=256", "Ret 1%"], fontsize=8.8)
     ax.set_ylabel("Official Video-MME Accuracy (%)")
-    ax.set_title("(a) Stream 1: Official MCQ (N=100)")
+    ax.set_title("(a) Official Video-MME MCQ (1–2 tok, N=100)")
     ax.set_ylim(0, 84)
     ax.legend(fontsize=7.6, loc="lower center", ncol=3, bbox_to_anchor=(0.5, 0.01))
 
@@ -656,27 +654,27 @@ def _plot_fig9_e6_dual_protocol(tables: dict[str, Any]) -> None:
     vdc_arms = {r["arm"]: r for r in tables["E6"]["vdc_r5"]["arms"]}
     vmme_arms = tables["E6"]["videomme_r6_stream2_long_decode"]
     order = ["AR", "Full", "K256", "Ret1%", "TF512_dyn", "Cut"]
-    lbls = ["AR", "Full", "K256", "Ret1%", "TF512\ndyn", "Cut"]
+    lbls = ["AR", "Full", "K=256", "Ret 1%", "Text-First\n512", "No-Vis"]
     x2 = np.arange(len(order))
     w2 = 0.36
     m_vdc = [vdc_arms[a]["ms_per_token"] for a in order]
     m_vmme = [vmme_arms[a]["ms_per_token"] for a in order]
-    b1 = ax.bar(x2 - w2 / 2, m_vdc, width=w2, color=C_ORANGE, label="VDC R5 (N=10, 3 rep)")
-    b2 = ax.bar(x2 + w2 / 2, m_vmme, width=w2, color=C_BLUE, label="VMME R6 (M=20)")
+    b1 = ax.bar(x2 - w2 / 2, m_vdc, width=w2, color=C_ORANGE, label="VDC (N=10, 3 rep)")
+    b2 = ax.bar(x2 + w2 / 2, m_vmme, width=w2, color=C_BLUE, label="Video-MME (M=20)")
     for b in b1:
         ax.text(b.get_x() + b.get_width() / 2 - 0.03, b.get_height() + 0.28, f"{b.get_height():.2f}", ha="center", va="bottom", fontsize=6.1, color=C_ORANGE, rotation=90)
     for b in b2:
         ax.text(b.get_x() + b.get_width() / 2 + 0.03, b.get_height() + 0.28, f"{b.get_height():.2f}", ha="center", va="bottom", fontsize=6.1, color=C_BLUE, rotation=90)
     ax.text(
         0.48, 0.72,
-        "Best Speedup vs AR:\n  VDC:  1.53× (Ret1%)\n  VMME: 1.58× (Cut/TF512)",
+        "Peak Speedup vs AR:\n  VDC:       1.53× (Ret 1%)\n  Video-MME: 1.58× (No-Vis / TF512)",
         transform=ax.transAxes, fontsize=7.6,
         bbox=dict(boxstyle="round,pad=0.25", facecolor="#ebf5fb", edgecolor=C_BLUE),
     )
     ax.set_xticks(x2)
     ax.set_xticklabels(lbls, fontsize=8.3)
     ax.set_ylabel("Decode Latency  (ms / token)")
-    ax.set_title("(b) Stream 2: Latency Transfer (G63)")
+    ax.set_title("(b) Long-Form Decode Latency (~240 tok, 25K)")
     ax.set_ylim(0, 22.8)
     ax.legend(fontsize=7.6, loc="upper right")
 
@@ -684,25 +682,25 @@ def _plot_fig9_e6_dual_protocol(tables: dict[str, Any]) -> None:
     ax = axes[2]
     g5 = pd.DataFrame(tables["E6"]["vdc_r5"]["breakeven_grid_vs_ret1"])
     g6 = pd.DataFrame(tables["E6"]["videomme_r6_stream2_breakeven"]["grid"])
-    ax.plot(g6["overhead_pct"], g6["tau_needed_5pct_faster"], marker="o", linewidth=2.2, color=C_BLUE, label="VMME ≥5% faster vs Cut")
-    ax.plot(g5["overhead_pct"], g5["tau_needed_5pct_faster"], marker="s", linewidth=2.2, color=C_ORANGE, label="VDC ≥5% faster vs Ret1%")
-    ax.axhline(tables["E6"]["videomme_r6_stream2_breakeven"]["tau_base"], color=C_BLUE, linestyle="--", linewidth=1.2, alpha=0.7, label="VMME τ_base (3.63)")
-    ax.axhline(tables["E6"]["vdc_r5"]["tau_base"], color=C_ORANGE, linestyle="--", linewidth=1.2, alpha=0.7, label="VDC τ_base (3.41)")
+    ax.plot(g6["overhead_pct"], g6["tau_needed_5pct_faster"], marker="o", linewidth=2.2, color=C_BLUE, label="Video-MME ≥5% faster vs No-Vis")
+    ax.plot(g5["overhead_pct"], g5["tau_needed_5pct_faster"], marker="s", linewidth=2.2, color=C_ORANGE, label="VDC ≥5% faster vs Ret 1%")
+    ax.axhline(tables["E6"]["videomme_r6_stream2_breakeven"]["tau_base"], color=C_BLUE, linestyle="--", linewidth=1.2, alpha=0.7, label="Video-MME baseline τ (3.63)")
+    ax.axhline(tables["E6"]["vdc_r5"]["tau_base"], color=C_ORANGE, linestyle="--", linewidth=1.2, alpha=0.7, label="VDC baseline τ (3.41)")
     for _, r in g6.iterrows():
         ax.text(r["overhead_pct"], r["tau_needed_5pct_faster"] + 0.055, f"{r['tau_needed_5pct_faster']:.2f}", ha="center", fontsize=7.6, color=C_BLUE)
     ax.text(
         0.47, 0.04,
-        "Verify Share (fastest arm):\n  VDC Ret1%:  85.4% (draft 6.7%)\n  VMME Cut:   88.6% (draft 7.0%)",
+        "Target Verify Share (fastest):\n  VDC Ret 1%:   85.4% (draft 6.7%)\n  VMME No-Vis:  88.6% (draft 7.0%)",
         transform=ax.transAxes, fontsize=7.5,
         bbox=dict(boxstyle="round,pad=0.25", facecolor="#f4f6f7", edgecolor=C_GRAY),
     )
     ax.set_xlabel("Extra Per-Round Overhead (%)")
     ax.set_ylabel("Required Effective  τ")
-    ax.set_title("(c) Break-Even Frontier Transfer")
+    ax.set_title("(c) Break-Even Target for ≥5% Extra Speedup")
     ax.set_ylim(3.05, 4.92)
     ax.legend(fontsize=7.3, loc="upper left")
 
-    fig.suptitle("Insight E6 (Deployment Transfer, RTX 3090 Exclusive, vdflash_fa, sdpa_fallback=0): Dual-Protocol Parity & Table 1 Economics", fontweight="bold", y=1.03)
+    fig.suptitle("Finding 4 (Deployment on RTX 3090, FlashAttention): Lossless MCQ Parity, Real Speedup, and Verification Bottleneck", fontweight="bold", y=1.03)
     fig.savefig(FIG_DIR / "fig9_r6_e6_deployment_dual_protocol.png")
     plt.close(fig)
 

@@ -12,12 +12,40 @@ import tempfile
 
 MATH_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     (
-        r"$o_{V0} = (1 - p_V) \cdot o_{\text{Mask}}$",
-        '<span class="math"><i>o</i><sub>V0</sub> = (1 &minus; <i>p</i><sub>V</sub>) &middot; <i>o</i><sub>Mask</sub></span>',
+        r"$o_{V=0} = (1 - p_V) \cdot o_{\text{No-Vis}}$",
+        '<span class="math"><i>o</i><sub>V=0</sub> = (1 &minus; <i>p</i><sub>V</sub>) &middot; <i>o</i><sub>No-Vis</sub></span>',
     ),
     (
         r"$p_V = \sigma(D_h)$",
         '<span class="math"><i>p</i><sub>V</sub> = &sigma;(<i>D</i><sub>h</sub>)</span>',
+    ),
+    (
+        r"$\Delta b = -\alpha \log(K / K_0)$",
+        '<span class="math">&Delta;<i>b</i> = &minus;&alpha; log(<i>K</i> / <i>K</i><sub>0</sub>)</span>',
+    ),
+    (
+        r"$K_0 = 400$",
+        '<span class="math"><i>K</i><sub>0</sub> = 400</span>',
+    ),
+    (
+        r"$d_t = \log p_{\text{Target}}(y_t \mid V_{\text{thật}}, y_{<t}) - \log p_{\text{Target}}(y_t \mid V_{\text{tráo}}, y_{<t})$",
+        '<span class="math"><i>d</i><sub><i>t</i></sub> = log <i>p</i><sub>Target</sub>(<i>y</i><sub><i>t</i></sub> | <i>V</i><sub>thật</sub>, <i>y</i><sub>&lt;<i>t</i></sub>) &minus; log <i>p</i><sub>Target</sub>(<i>y</i><sub><i>t</i></sub> | <i>V</i><sub>tráo</sub>, <i>y</i><sub>&lt;<i>t</i></sub>)</span>',
+    ),
+    (
+        r"$d_t$",
+        '<span class="math"><i>d</i><sub><i>t</i></sub></span>',
+    ),
+    (
+        r"$y_t$",
+        '<span class="math"><i>y</i><sub><i>t</i></sub></span>',
+    ),
+    (
+        r"$D_h$",
+        '<span class="math"><i>D</i><sub><i>h</i></sub></span>',
+    ),
+    (
+        r"$p_V$",
+        '<span class="math"><i>p</i><sub>V</sub></span>',
     ),
     (
         r"$\tau \ge (\tau_{\text{base}}/0.95)\times(1+\text{overhead})$",
@@ -30,7 +58,7 @@ CSS_STYLES = r"""
   size: A4 portrait;
   margin: 11.5mm 10mm 11.5mm 10mm;
   @top-right {
-    content: "FINAL v2.2 \2014 Insights E1, E2, E3, E6 (R5 + R6)";
+    content: "Long-Video VLM Speculative Decoding \2014 Báo cáo Phân tích Thực nghiệm";
     font-family: "Noto Sans", "DejaVu Sans", sans-serif;
     font-size: 7.0pt;
     color: #6c7a89;
@@ -317,6 +345,7 @@ td[style*="text-align: right"],
 th[style*="text-align: right"] {
   text-align: right !important;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 /* Figures */
@@ -438,7 +467,7 @@ def _wrap_header_banner(html: str) -> str:
     rest = html[m.end() :]
     banner = (
         '<div class="doc-header">'
-        '<div class="doc-kicker">Video-DFlash &middot; Phân tích Thực nghiệm Top-Tier &middot; R5 + R6 Combined Report</div>'
+        '<div class="doc-kicker">Video-VLM Speculative Decoding &middot; Tài liệu Phân tích gửi Nhóm Đồng tác giả</div>'
         f"{h1_html}"
         f'<div class="doc-meta">{meta_html}</div>'
         "</div>\n"
@@ -472,7 +501,7 @@ def build_html(md_path: Path) -> str:
     return (
         "<!DOCTYPE html>\n"
         '<html lang="vi">\n<head>\n<meta charset="utf-8">\n'
-        "<title>Báo cáo Hoàn thiện Các Insight E1, E2, E3, E6 (FINAL v2.2)</title>\n"
+        "<title>Phân tích Thực nghiệm &amp; Bốn Phát hiện Cốt lõi — Speculative Decoding cho Video-VLM Ngữ cảnh Dài</title>\n"
         f"<style>{CSS_STYLES}</style>\n"
         f"</head>\n<body>\n{body_html}\n</body>\n</html>\n"
     )
