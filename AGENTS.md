@@ -37,6 +37,14 @@ Use short, imperative commit subjects such as `Add ...`, `Fix ...`, or `Update .
 
 Never commit access tokens, local model paths, raw datasets, checkpoints, or large generated caches. Use Hugging Face CLI authentication and variables such as `HF_HOME` for credentials and storage configuration. Before sharing results, check logs and configs for secrets or private dataset locations.
 
+## Search & Graph Scope (VDFlash)
+
+- Follow `code-graph-routing` when exploring code.
+- **Primary scope:** `src/`, `scripts/`, `tests/`, and root `.py` entry points (`wrap_loops.py`, `build_msd_reference_comparison.py`).
+- **Exclude unless explicitly asked:** `results/`, `markdown/`, `artifacts/`, `checkpoints/`, `data/`, `dataset/`, `logs/`.
+- **Conditional scope:** `externals/` only when calls cross out of `src/`.
+- **SpannerCG status:** Use `spannercg_explore` only after `.spannercg/` or `spannercg.json` exists at repo root; otherwise use scoped `rg` and slice reads.
+
 ## Workflow Memory
 
 See [WORKFLOW_NOTES.md](WORKFLOW_NOTES.md) for the persistent experiment,
