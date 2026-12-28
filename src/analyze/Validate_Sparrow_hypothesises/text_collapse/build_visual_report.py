@@ -701,7 +701,7 @@ def _build_report_md(
     add(f"1. **Không chỉ riêng token hình ảnh gây sụp đổ:** Khi thay `25K` token hình ảnh bằng `25K` token text (không có video nào), `τ` của cả **6/6 mô hình** vẫn rơi mạnh từ **`{min(p1_400):.2f}–{max(p1_400):.2f} → {min(p1_25k):.2f}–{max(p1_25k):.2f}`** (text đầu vào dài, giảm **`{abs(max(p1_pcts)):.0f}%–{abs(min(p1_pcts)):.0f}%`**) và từ **`{min(p2b_400):.2f}–{max(p2b_400):.2f} → {min(p2b_25k):.2f}–{max(p2b_25k):.2f}`** (text sinh ra dài, giảm **`{abs(max(p2b_pcts)):.0f}%–{abs(min(p2b_pcts)):.0f}%`**).")
     add("2. **Xảy ra cả lúc đọc đề bài lẫn lúc tự viết câu trả lời:** Khi mô hình tự sinh tự do dưới `3,000` token, giữ đoạn đã viết vẫn ổn. Vượt qua **`3,000` token**, đoạn text cũ bắt đầu hút mạnh attention và việc cắt bỏ đoạn cũ giúp `τ` bật tăng trở lại rõ rệt.")
     add(f"3. **Bên nào nhiều token hơn sẽ lấn át bên còn lại:** Khi đặt cạnh nhau `400` token video và `25K` token text, lượng text khổng lồ **ép phần attention dành cho `400` token video xuống chỉ còn `{min(m1_pv25k):.2f}%–{max(m1_pv25k):.2f}%`**.")
-    add("4. **Sửa được bằng cách giảm nhẹ điểm chú ý (không cần xóa text):** Chỉ cần phạt nhẹ trọng số chú ý vào text cũ, `τ` của `DFlash` và `MSD-d3/d5` bật lại gần bằng mức cắt sạch (**`97%–101%`**). Ngược lại, xóa trắng nội dung text cũ nhưng giữ nguyên chỗ trống **không chữa được**.")
+    add("4. **Sửa được bằng cách giảm nhẹ điểm chú ý (không cần xóa text):** Chỉ cần phạt nhẹ trọng số chú ý vào text cũ, `τ` của `DFlash` và `MSD-d3/d5` bật lại gần bằng mức cắt sạch tại `25K` (**`97%–101%`** khoảng chênh giữa *giữ đủ `25K`* và *cắt text cũ*, không phải so với mốc `400` token). Ngược lại, xóa trắng nội dung text cũ nhưng giữ nguyên chỗ trống **không chữa được**.")
     add("")
     add("### Bảng tổng quan đối xứng: Visual dài trước đây vs Text dài hiện tại (`400 → 25,000` token)")
     add("")
@@ -882,7 +882,7 @@ def _build_report_md(
     add("")
     add("### Bảng 3 · Kết quả can thiệp tại `25K` text đầu vào thuần text (`0` video)")
     add("")
-    add("| Mô hình | Giữ đủ `25K` | Xóa nội dung (giữ chỗ trống) | Mốc cắt text cũ | Phạt nhẹ điểm chú ý | Mức hồi phục | `% Attention` text cũ (`trước → sau`) |")
+    add("| Mô hình | Giữ đủ `25K` | Xóa nội dung (giữ chỗ trống) | Mốc cắt text cũ | Phạt nhẹ điểm chú ý | Mức hồi phục *(so với mốc cắt 25K)* | `% Attention` text cũ (`trước → sau`) |")
     add("|---|---:|---:|---:|---:|---:|---:|")
     for mk in ALL_MODEL_KEYS:
         is_df = mk.startswith("dflash")
@@ -897,6 +897,8 @@ def _build_report_md(
             f"| **`{MODEL_REGISTRY[mk]['label']}`** | `{tf:.2f}` | `{tv0:.2f}` | {cut_s} "
             f"| **`{float(best_r['tau']):.2f}`** | **`{rec:.0f}%`**{note} | `{pf:.0f}% → {float(best_r['p_old'])*100:.1f}%` |"
         )
+    add("")
+    add("*Cách tính cột Mức hồi phục:* `(τ_phạt − τ_giữ_đủ_25K) / (τ_cắt_text_cũ − τ_giữ_đủ_25K)`. Thước đo này so tại cùng mốc `25K` (`100%` = đạt đúng **Mốc cắt text cũ**), **không** so với mốc `400` token ban đầu. Ví dụ `DFlash-Bal`: `(1.13 − 0.58) / (1.12 − 0.58) ≈ 101%` (vượt nhẹ mốc cắt `1.12`; nếu so thô với mốc `400` token `1.39` thì `1.13` đạt `~81%`).")
     add("")
     add("- **Xóa trắng nội dung text cũ KHÔNG chữa được bệnh:** trên `MSD-d3` (`0.37 → 0.06`), `MSD-d5` (`0.43 → 0.10`) và `DFlash-Smatched` (`0.22 → 0.12`), `τ` thậm chí còn tụt thấp hơn nữa vì số lượng chỗ trống vẫn hút cạn attention.")
     add("- **Chỉ cần phạt nhẹ điểm chú ý (không xóa 1 chữ nào)**, `DFlash-Bal` (**`101%`**), `DFlash-Smatched` (**`101%`**), `MSD-d3` (**`97%`**) và `MSD-d5` (**`98%`**) đều hồi phục gần trọn vẹn về mốc cắt sạch. Riêng hai mô hình `1` lớp (`MSD-d1`: **`75%`**, `MSD-7B`: **`61%`**) vẫn đang đi lên thẳng đứng ở `α = 2.0` (chưa chạm ngưỡng bão hòa).")

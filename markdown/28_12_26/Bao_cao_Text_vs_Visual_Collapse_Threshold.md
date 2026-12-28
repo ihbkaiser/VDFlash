@@ -34,7 +34,7 @@ Trong giải mã suy đoán (*speculative decoding*), thay vì để mô hình l
 1. **Không chỉ riêng token hình ảnh gây sụp đổ:** Khi thay `25K` token hình ảnh bằng `25K` token text (không có video nào), `τ` của cả **6/6 mô hình** vẫn rơi mạnh từ **`1.21–1.83 → 0.22–0.57`** (text đầu vào dài, giảm **`59%–83%`**) và từ **`2.10–3.36 → 0.33–0.79`** (text sinh ra dài, giảm **`70%–90%`**).
 2. **Xảy ra cả lúc đọc đề bài lẫn lúc tự viết câu trả lời:** Khi mô hình tự sinh tự do dưới `3,000` token, giữ đoạn đã viết vẫn ổn. Vượt qua **`3,000` token**, đoạn text cũ bắt đầu hút mạnh attention và việc cắt bỏ đoạn cũ giúp `τ` bật tăng trở lại rõ rệt.
 3. **Bên nào nhiều token hơn sẽ lấn át bên còn lại:** Khi đặt cạnh nhau `400` token video và `25K` token text, lượng text khổng lồ **ép phần attention dành cho `400` token video xuống chỉ còn `0.45%–4.23%`**.
-4. **Sửa được bằng cách giảm nhẹ điểm chú ý (không cần xóa text):** Chỉ cần phạt nhẹ trọng số chú ý vào text cũ, `τ` của `DFlash` và `MSD-d3/d5` bật lại gần bằng mức cắt sạch (**`97%–101%`**). Ngược lại, xóa trắng nội dung text cũ nhưng giữ nguyên chỗ trống **không chữa được**.
+4. **Sửa được bằng cách giảm nhẹ điểm chú ý (không cần xóa text):** Chỉ cần phạt nhẹ trọng số chú ý vào text cũ, `τ` của `DFlash` và `MSD-d3/d5` bật lại gần bằng mức cắt sạch tại `25K` (**`97%–101%`** khoảng chênh giữa *giữ đủ `25K`* và *cắt text cũ*, không phải so với mốc `400` token). Ngược lại, xóa trắng nội dung text cũ nhưng giữ nguyên chỗ trống **không chữa được**.
 
 ### Bảng tổng quan đối xứng: Visual dài trước đây vs Text dài hiện tại (`400 → 25,000` token)
 
@@ -173,7 +173,7 @@ Trên kịch bản **Text đầu vào dài (0 video) tại `25K` token**, chúng
 
 ### Bảng 3 · Kết quả can thiệp tại `25K` text đầu vào thuần text (`0` video)
 
-| Mô hình | Giữ đủ `25K` | Xóa nội dung (giữ chỗ trống) | Mốc cắt text cũ | Phạt nhẹ điểm chú ý | Mức hồi phục | `% Attention` text cũ (`trước → sau`) |
+| Mô hình | Giữ đủ `25K` | Xóa nội dung (giữ chỗ trống) | Mốc cắt text cũ | Phạt nhẹ điểm chú ý | Mức hồi phục *(so với mốc cắt 25K)* | `% Attention` text cũ (`trước → sau`) |
 |---|---:|---:|---:|---:|---:|---:|
 | **`DFlash-Bal`** | `0.58` | `0.62` | `1.12` | **`1.13`** | **`101%`** | `79% → 14.4%` |
 | **`DFlash-Smatched`** | `0.22` | `0.12` | `1.05` | **`1.06`** | **`101%`** | `84% → 0.7%` |
@@ -181,6 +181,8 @@ Trên kịch bản **Text đầu vào dài (0 video) tại `25K` token**, chúng
 | **`MSD-d3`** | `0.37` | `0.06` | `1.07` *(toàn bộ lớp)* | **`1.05`** | **`97%`** | `92% → 4.9%` |
 | **`MSD-d5`** | `0.43` | `0.10` | `1.35` *(toàn bộ lớp)* | **`1.33`** | **`98%`** | `89% → 2.9%` |
 | **`MSD-7B`** | `0.24` | `0.72` | `1.04` | **`0.73`** | **`61%`** *(chưa bão hòa)* | `94% → 27.6%` |
+
+*Cách tính cột Mức hồi phục:* `(τ_phạt − τ_giữ_đủ_25K) / (τ_cắt_text_cũ − τ_giữ_đủ_25K)`. Thước đo này so tại cùng mốc `25K` (`100%` = đạt đúng **Mốc cắt text cũ**), **không** so với mốc `400` token ban đầu. Ví dụ `DFlash-Bal`: `(1.13 − 0.58) / (1.12 − 0.58) ≈ 101%` (vượt nhẹ mốc cắt `1.12`; nếu so thô với mốc `400` token `1.39` thì `1.13` đạt `~81%`).
 
 - **Xóa trắng nội dung text cũ KHÔNG chữa được bệnh:** trên `MSD-d3` (`0.37 → 0.06`), `MSD-d5` (`0.43 → 0.10`) và `DFlash-Smatched` (`0.22 → 0.12`), `τ` thậm chí còn tụt thấp hơn nữa vì số lượng chỗ trống vẫn hút cạn attention.
 - **Chỉ cần phạt nhẹ điểm chú ý (không xóa 1 chữ nào)**, `DFlash-Bal` (**`101%`**), `DFlash-Smatched` (**`101%`**), `MSD-d3` (**`97%`**) và `MSD-d5` (**`98%`**) đều hồi phục gần trọn vẹn về mốc cắt sạch. Riêng hai mô hình `1` lớp (`MSD-d1`: **`75%`**, `MSD-7B`: **`61%`**) vẫn đang đi lên thẳng đứng ở `α = 2.0` (chưa chạm ngưỡng bão hòa).
