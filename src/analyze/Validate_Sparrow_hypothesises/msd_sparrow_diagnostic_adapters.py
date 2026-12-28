@@ -1328,6 +1328,9 @@ class MSDSpecAdapter(_BaseTreeDraftAdapter):
         key_block_mask: torch.Tensor | None = None,
         query_is_visual: torch.Tensor | None = None,
         zero_value_indices: torch.Tensor | None = None,
+        visual_logit_bias: tuple[torch.Tensor, float] | None = None,
+        dilution_stats_sink: list[dict[str, float]] | None = None,
+        dilution_extra_masks: dict[str, torch.Tensor] | None = None,
         chunk_size: int = 2048,
     ) -> torch.Tensor:
         q_len = int(hidden_states.shape[1])
@@ -1346,6 +1349,11 @@ class MSDSpecAdapter(_BaseTreeDraftAdapter):
                     if query_is_visual is not None
                     else None
                 )
+                c_vb = (
+                    (visual_logit_bias[0][: past_start + end], float(visual_logit_bias[1]))
+                    if visual_logit_bias is not None
+                    else None
+                )
                 buf.append(
                     self._layer_forward_cached(
                         hidden_states[:, start:end, :],
@@ -1355,6 +1363,9 @@ class MSDSpecAdapter(_BaseTreeDraftAdapter):
                         key_block_mask=c_kbm,
                         query_is_visual=c_qvis,
                         zero_value_indices=zero_value_indices,
+                        visual_logit_bias=c_vb,
+                        dilution_stats_sink=None,
+                        dilution_extra_masks=None,
                         chunk_size=chunk_size,
                     )
                 )
@@ -1398,13 +1409,31 @@ class MSDSpecAdapter(_BaseTreeDraftAdapter):
                 key_block_mask is not None
                 and bool(key_block_mask[:kv_len].any().item())
             )
+            vis_k_bias: torch.Tensor | None = None
+            bias_val = 0.0
+            if visual_logit_bias is not None:
+                raw_vk, raw_bv = visual_logit_bias
+                bias_val = float(raw_bv)
+                raw_vk = raw_vk.to(device=q.device, dtype=torch.bool)
+                if int(raw_vk.shape[0]) >= kv_len:
+                    vis_k_bias = raw_vk[:kv_len]
+                else:
+                    pad_len = kv_len - int(raw_vk.shape[0])
+                    vis_k_bias = torch.cat(
+                        (raw_vk, torch.zeros(pad_len, dtype=torch.bool, device=q.device)), dim=0
+                    )
+            has_logit_bias = (
+                vis_k_bias is not None
+                and bias_val != 0.0
+                and bool(vis_k_bias.any().item())
+            )
             if sub_mask is not None:
                 prefix_len = kv_len - sub_mask.shape[-1]
                 full_mask = torch.cat(
                     [torch.ones((1, 1, q_len, prefix_len), dtype=torch.bool, device=q.device), sub_mask],
                     dim=-1,
                 )
-            elif kv_len == q_len and not has_block_mask:
+            elif kv_len == q_len and not has_block_mask and not has_logit_bias:
                 full_mask = None
             else:
                 past_len = kv_len - q_len
@@ -1413,12 +1442,12 @@ class MSDSpecAdapter(_BaseTreeDraftAdapter):
                     [torch.ones((1, 1, q_len, past_len), dtype=torch.bool, device=q.device), sub_causal],
                     dim=-1,
                 )
+            if query_is_visual is None:
+                q_nonvis = torch.ones(q_len, dtype=torch.bool, device=q.device)
+            else:
+                q_nonvis = ~query_is_visual[:q_len].to(device=q.device, dtype=torch.bool)
             if has_block_mask:
                 kbm = key_block_mask[:kv_len].to(device=q.device, dtype=torch.bool)
-                if query_is_visual is None:
-                    q_nonvis = torch.ones(q_len, dtype=torch.bool, device=q.device)
-                else:
-                    q_nonvis = ~query_is_visual[:q_len].to(device=q.device, dtype=torch.bool)
                 # Block visual keys across BOTH prior prefix and current chunk for non-visual queries only.
                 block_2d = q_nonvis.unsqueeze(-1) & kbm.unsqueeze(0)
                 full_mask = full_mask & (~block_2d.view(1, 1, q_len, kv_len))
@@ -1430,13 +1459,131 @@ class MSDSpecAdapter(_BaseTreeDraftAdapter):
                     safe_self = torch.zeros_like(full_mask)
                     safe_self[:, :, q_idx, past_len + q_idx] = True
                     full_mask = full_mask | (empty_rows & safe_self)
-            if full_mask is None:
+
+            scale = 1.0 / math.sqrt(attn.head_dim)
+            if dilution_stats_sink is not None and vis_k_bias is not None:
+                vis_pos = torch.nonzero(vis_k_bias, as_tuple=False).flatten()
+                nv_pos = torch.nonzero(~vis_k_bias, as_tuple=False).flatten()
+                n_vis = int(vis_pos.numel())
+                n_nv = int(nv_pos.numel())
+                q_nv_idx = torch.nonzero(q_nonvis, as_tuple=False).flatten()
+                if q_nv_idx.numel() > 0:
+                    q_stat = q[0].index_select(1, q_nv_idx).float()
+                    scores = torch.matmul(q_stat, k_rep[0].float().transpose(-2, -1)) * scale
+                    if has_logit_bias:
+                        scores.index_add_(
+                            -1,
+                            vis_pos,
+                            torch.full(
+                                (scores.shape[0], scores.shape[1], n_vis),
+                                bias_val,
+                                dtype=torch.float32,
+                                device=scores.device,
+                            ),
+                        )
+                    if full_mask is not None:
+                        m_stat = full_mask[0, 0].index_select(0, q_nv_idx)
+                        scores = scores.masked_fill(~m_stat.unsqueeze(0), float("-inf"))
+                    elif q_len > 1:
+                        c_mask = torch.tril(
+                            torch.ones((q_len, kv_len), dtype=torch.bool, device=scores.device)
+                        ).index_select(0, q_nv_idx)
+                        scores = scores.masked_fill(~c_mask.unsqueeze(0), float("-inf"))
+                    h_old_mean = float("nan")
+                    k_eff_old_mean = float("nan")
+                    extra_rec: dict[str, float] = {}
+                    if n_vis > 0 and n_nv > 0:
+                        s_vis = scores.index_select(-1, vis_pos)
+                        lse_v = torch.logsumexp(s_vis, dim=-1)
+                        lse_nv = torch.logsumexp(scores.index_select(-1, nv_pos), dim=-1)
+                        d_h = lse_v - lse_nv
+                        p_v = torch.sigmoid(d_h)
+                        finite_dh = d_h[torch.isfinite(d_h)]
+                        d_h_mean = float(finite_dh.mean().item()) if finite_dh.numel() else float("nan")
+                        p_v_mean = float(p_v.mean().item())
+                        lp_vis = F.log_softmax(s_vis, dim=-1)
+                        h_vis = (-(lp_vis.exp() * lp_vis).sum(dim=-1)).clamp_min(0.0)
+                        h_old_mean = float(h_vis.mean().item())
+                        k_eff_old_mean = float(torch.exp(h_vis).mean().item())
+                    elif n_vis > 0:
+                        d_h_mean = float("inf")
+                        p_v_mean = 1.0
+                        lp_vis = F.log_softmax(scores.index_select(-1, vis_pos), dim=-1)
+                        h_vis = (-(lp_vis.exp() * lp_vis).sum(dim=-1)).clamp_min(0.0)
+                        h_old_mean = float(h_vis.mean().item())
+                        k_eff_old_mean = float(torch.exp(h_vis).mean().item())
+                    else:
+                        d_h_mean = float("-inf")
+                        p_v_mean = 0.0
+                    if dilution_extra_masks:
+                        w_stat = torch.softmax(scores, dim=-1)
+                        for m_name, m_tensor in dilution_extra_masks.items():
+                            em = m_tensor.to(device=scores.device, dtype=torch.bool)
+                            if int(em.shape[0]) >= kv_len:
+                                em = em[:kv_len]
+                            else:
+                                em = torch.cat(
+                                    (em, torch.zeros(kv_len - int(em.shape[0]), dtype=torch.bool, device=scores.device)),
+                                    dim=0,
+                                )
+                            m_pos = torch.nonzero(em, as_tuple=False).flatten()
+                            nm_pos = torch.nonzero(~em, as_tuple=False).flatten()
+                            if m_pos.numel() > 0:
+                                extra_rec[f"p_{m_name}_mean"] = float(
+                                    w_stat.index_select(-1, m_pos).sum(dim=-1).mean().item()
+                                )
+                                if nm_pos.numel() > 0:
+                                    lse_m = torch.logsumexp(scores.index_select(-1, m_pos), dim=-1)
+                                    lse_nm = torch.logsumexp(scores.index_select(-1, nm_pos), dim=-1)
+                                    ed = lse_m - lse_nm
+                                    fin_ed = ed[torch.isfinite(ed)]
+                                    extra_rec[f"d_h_{m_name}_mean"] = (
+                                        float(fin_ed.mean().item()) if fin_ed.numel() else float("nan")
+                                    )
+                                else:
+                                    extra_rec[f"d_h_{m_name}_mean"] = float("inf")
+                            else:
+                                extra_rec[f"p_{m_name}_mean"] = 0.0
+                                extra_rec[f"d_h_{m_name}_mean"] = float("-inf")
+                else:
+                    d_h_mean = float("nan")
+                    p_v_mean = float("nan")
+                    h_old_mean = float("nan")
+                    k_eff_old_mean = float("nan")
+                    extra_rec = {}
+                rec_msd: dict[str, float] = {
+                    "layer_idx": int(layer_idx),
+                    "n_vis": n_vis,
+                    "n_nonvis": n_nv,
+                    "d_h_mean": d_h_mean,
+                    "p_v_mean": p_v_mean,
+                    "h_old_mean": h_old_mean,
+                    "k_eff_old_mean": k_eff_old_mean,
+                }
+                rec_msd.update(extra_rec)
+                dilution_stats_sink.append(rec_msd)
+
+            if has_logit_bias:
+                assert full_mask is not None and vis_k_bias is not None
+                bias_2d = (q_nonvis.unsqueeze(-1) & vis_k_bias.unsqueeze(0)).view(
+                    1, 1, q_len, kv_len
+                ).to(dtype=q.dtype) * bias_val
+                add_mask = (
+                    torch.zeros((1, 1, q_len, kv_len), dtype=q.dtype, device=q.device).masked_fill(
+                        ~full_mask, torch.finfo(q.dtype).min
+                    )
+                    + bias_2d
+                )
                 att = F.scaled_dot_product_attention(
-                    q, k_rep, v_rep, attn_mask=None, is_causal=(q_len > 1), scale=1.0 / math.sqrt(attn.head_dim)
+                    q, k_rep, v_rep, attn_mask=add_mask, scale=scale
+                )
+            elif full_mask is None:
+                att = F.scaled_dot_product_attention(
+                    q, k_rep, v_rep, attn_mask=None, is_causal=(q_len > 1), scale=scale
                 )
             else:
                 att = F.scaled_dot_product_attention(
-                    q, k_rep, v_rep, attn_mask=full_mask, scale=1.0 / math.sqrt(attn.head_dim)
+                    q, k_rep, v_rep, attn_mask=full_mask, scale=scale
                 )
             out = out + attn.o_proj(att.transpose(1, 2).contiguous().view(1, q_len, -1))
             out = out + layer.mlp(layer.post_attention_layernorm(out))

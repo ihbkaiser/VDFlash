@@ -1,3 +1,4 @@
+import math
 import time
 from typing import Any, Callable, Optional
 
@@ -351,8 +352,54 @@ class Qwen3DFlashAttention(nn.Module):
 
         # Optional visual logit debiasing: (vis_positions_or_bool_mask, bias_value).
         visual_logit_bias = getattr(self, "visual_logit_bias", None)
+        entropy_gated_visual_bias = getattr(self, "entropy_gated_visual_bias", None)
+        entropy_stats_sink = getattr(self, "entropy_stats_sink", None)
         bias_additive_mask: Optional[torch.Tensor] = None
-        if visual_logit_bias is not None:
+        if entropy_gated_visual_bias is not None:
+            vis_spec, eg_alpha, eg_k0 = entropy_gated_visual_bias
+            kv_len_cur = int(k.shape[-2])
+            if torch.is_tensor(vis_spec) and vis_spec.dtype == torch.bool:
+                vis_idx_t = torch.nonzero(vis_spec.to(device=q.device), as_tuple=False).flatten()
+            else:
+                vis_idx_t = torch.as_tensor(vis_spec, dtype=torch.long, device=q.device)
+            if vis_idx_t.numel() > 0:
+                bsz_cur, n_q_cur, q_len_cur, hdim_cur = q.shape
+                n_kv_cur = int(k.shape[1])
+                g_cur = self.num_key_value_groups
+                q_f = q.float().view(bsz_cur, n_kv_cur, g_cur, q_len_cur, hdim_cur)
+                k_vis = k.index_select(2, vis_idx_t).float()
+                s_vis = (
+                    torch.einsum("bngqd,bnvd->bngqv", q_f, k_vis)
+                    .reshape(bsz_cur, n_q_cur, q_len_cur, -1)
+                    * self.scaling
+                )
+                log_p_vis = torch.nn.functional.log_softmax(s_vis, dim=-1)
+                h_vis = (-(log_p_vis.exp() * log_p_vis).sum(dim=-1)).clamp_min(0.0)
+                log_k0 = math.log(float(eg_k0))
+                delta_b = -float(eg_alpha) * (h_vis - log_k0).clamp_min(0.0)
+                if entropy_stats_sink is not None:
+                    k_eff_vis = torch.exp(h_vis)
+                    entropy_stats_sink.append(
+                        {
+                            "layer_idx": int(self.layer_idx),
+                            "h_vis_mean": float(h_vis.mean().item()),
+                            "h_vis_min": float(h_vis.min().item()),
+                            "h_vis_max": float(h_vis.max().item()),
+                            "k_eff_vis_mean": float(k_eff_vis.mean().item()),
+                            "k_eff_vis_median": float(k_eff_vis.median().item()),
+                            "delta_b_mean": float(delta_b.mean().item()),
+                            "frac_gated_zero": float((h_vis <= log_k0).float().mean().item()),
+                        }
+                    )
+                if float(eg_alpha) > 0.0 and bool((delta_b != 0).any().item()):
+                    bias_vec = torch.zeros(
+                        (bsz_cur, n_q_cur, q_len_cur, kv_len_cur),
+                        dtype=torch.float32,
+                        device=q.device,
+                    )
+                    bias_vec[..., vis_idx_t] = delta_b.unsqueeze(-1)
+                    bias_additive_mask = bias_vec
+        elif visual_logit_bias is not None:
             vis_spec, bias_val = visual_logit_bias
             kv_len_cur = int(k.shape[-2])
             bias_vec = torch.zeros((1, 1, 1, kv_len_cur), dtype=torch.float32, device=q.device)
@@ -367,6 +414,7 @@ class Qwen3DFlashAttention(nn.Module):
         # Optional exact FP32 dilution diagnostics (D_h, p_V, fixed-Q o_V0=(1-p_V)o_Mask).
         dilution_stats_sink = getattr(self, "dilution_stats_sink", None)
         dilution_vis_mask = getattr(self, "dilution_vis_mask", None)
+        dilution_extra_masks = getattr(self, "dilution_extra_masks", None)
         if dilution_stats_sink is not None and dilution_vis_mask is not None:
             vm = dilution_vis_mask.to(device=q.device, dtype=torch.bool)
             if vm.ndim != 1 or int(vm.shape[0]) != int(k.shape[-2]):
@@ -375,8 +423,25 @@ class Qwen3DFlashAttention(nn.Module):
                 )
             vis_pos_d = torch.nonzero(vm, as_tuple=False).flatten()
             nv_pos_d = torch.nonzero(~vm, as_tuple=False).flatten()
+            extra_pos_map: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+            if dilution_extra_masks:
+                for m_name, m_tensor in dilution_extra_masks.items():
+                    em = m_tensor.to(device=q.device, dtype=torch.bool)
+                    if em.ndim != 1 or int(em.shape[0]) != int(k.shape[-2]):
+                        raise ValueError(
+                            f"dilution_extra_masks[{m_name!r}] shape {tuple(em.shape)} "
+                            f"does not match kv_len={int(k.shape[-2])}"
+                        )
+                    extra_pos_map[str(m_name)] = (
+                        torch.nonzero(em, as_tuple=False).flatten(),
+                        torch.nonzero(~em, as_tuple=False).flatten(),
+                    )
             d_h_list: list[float] = []
             p_v_list: list[float] = []
+            h_old_list: list[float] = []
+            k_eff_old_list: list[float] = []
+            extra_p_lists: dict[str, list[float]] = {n: [] for n in extra_pos_map}
+            extra_dh_lists: dict[str, list[float]] = {n: [] for n in extra_pos_map}
             max_err = 0.0
             n_heads = int(q.shape[1])
             g = self.num_key_value_groups
@@ -387,7 +452,9 @@ class Qwen3DFlashAttention(nn.Module):
                 v_h = v[0, kv_h].float()  # [K, D]
                 scores_h = torch.matmul(q_h, k_h.transpose(-2, -1)) * self.scaling
                 if bias_additive_mask is not None:
-                    scores_h = scores_h + bias_additive_mask[0, 0]
+                    scores_h = scores_h + bias_additive_mask[
+                        0, 0 if bias_additive_mask.shape[1] == 1 else h_idx
+                    ]
                 if attention_mask is not None and torch.is_tensor(attention_mask):
                     am = attention_mask
                     if am.ndim == 4:
@@ -401,13 +468,19 @@ class Qwen3DFlashAttention(nn.Module):
                         scores_h = scores_h.masked_fill(~am_h, float("-inf"))
                     else:
                         scores_h = scores_h + am_h.float()
+                w_full: Optional[torch.Tensor] = None
                 if vis_pos_d.numel() > 0 and nv_pos_d.numel() > 0:
-                    lse_v = torch.logsumexp(scores_h.index_select(-1, vis_pos_d), dim=-1)
+                    s_vis_h = scores_h.index_select(-1, vis_pos_d)
+                    lse_v = torch.logsumexp(s_vis_h, dim=-1)
                     lse_nv = torch.logsumexp(scores_h.index_select(-1, nv_pos_d), dim=-1)
                     d_h_vec = lse_v - lse_nv
                     p_v_vec = torch.sigmoid(d_h_vec)
                     d_h_list.extend(d_h_vec.tolist())
                     p_v_list.extend(p_v_vec.tolist())
+                    lp_vis_h = torch.nn.functional.log_softmax(s_vis_h, dim=-1)
+                    h_vis_vec = (-(lp_vis_h.exp() * lp_vis_h).sum(dim=-1)).clamp_min(0.0)
+                    h_old_list.extend(h_vis_vec.tolist())
+                    k_eff_old_list.extend(torch.exp(h_vis_vec).tolist())
                     w_full = torch.softmax(scores_h, dim=-1)
                     scores_mask = scores_h.clone()
                     scores_mask[:, vis_pos_d] = float("-inf")
@@ -422,26 +495,64 @@ class Qwen3DFlashAttention(nn.Module):
                 elif vis_pos_d.numel() > 0:
                     d_h_list.extend([float("inf")] * int(q_len))
                     p_v_list.extend([1.0] * int(q_len))
+                    lp_vis_h = torch.nn.functional.log_softmax(
+                        scores_h.index_select(-1, vis_pos_d), dim=-1
+                    )
+                    h_vis_vec = (-(lp_vis_h.exp() * lp_vis_h).sum(dim=-1)).clamp_min(0.0)
+                    h_old_list.extend(h_vis_vec.tolist())
+                    k_eff_old_list.extend(torch.exp(h_vis_vec).tolist())
                 else:
                     d_h_list.extend([float("-inf")] * int(q_len))
                     p_v_list.extend([0.0] * int(q_len))
+                if extra_pos_map:
+                    if w_full is None:
+                        w_full = torch.softmax(scores_h, dim=-1)
+                    for m_name, (m_pos, nm_pos) in extra_pos_map.items():
+                        if m_pos.numel() > 0 and nm_pos.numel() > 0:
+                            extra_p_lists[m_name].extend(
+                                w_full.index_select(-1, m_pos).sum(dim=-1).tolist()
+                            )
+                            lse_m = torch.logsumexp(scores_h.index_select(-1, m_pos), dim=-1)
+                            lse_nm = torch.logsumexp(scores_h.index_select(-1, nm_pos), dim=-1)
+                            extra_dh_lists[m_name].extend((lse_m - lse_nm).tolist())
+                        elif m_pos.numel() > 0:
+                            extra_p_lists[m_name].extend([1.0] * int(q_len))
+                            extra_dh_lists[m_name].extend([float("inf")] * int(q_len))
+                        else:
+                            extra_p_lists[m_name].extend([0.0] * int(q_len))
+                            extra_dh_lists[m_name].extend([float("-inf")] * int(q_len))
             dh_t = torch.tensor(d_h_list, dtype=torch.float32)
             pv_t = torch.tensor(p_v_list, dtype=torch.float32)
             finite_dh = dh_t[torch.isfinite(dh_t)]
-            dilution_stats_sink.append(
-                {
-                    "layer_idx": int(self.layer_idx),
-                    "n_vis": int(vis_pos_d.numel()),
-                    "n_nonvis": int(nv_pos_d.numel()),
-                    "d_h_mean": float(finite_dh.mean().item()) if finite_dh.numel() else float("nan"),
-                    "d_h_std": float(finite_dh.std(unbiased=False).item()) if finite_dh.numel() else float("nan"),
-                    "d_h_median": float(finite_dh.median().item()) if finite_dh.numel() else float("nan"),
-                    "p_v_mean": float(pv_t.mean().item()),
-                    "p_v_std": float(pv_t.std(unbiased=False).item()),
-                    "p_v_median": float(pv_t.median().item()),
-                    "max_abs_err": float(max_err),
-                }
-            )
+            rec: dict[str, Any] = {
+                "layer_idx": int(self.layer_idx),
+                "n_vis": int(vis_pos_d.numel()),
+                "n_nonvis": int(nv_pos_d.numel()),
+                "d_h_mean": float(finite_dh.mean().item()) if finite_dh.numel() else float("nan"),
+                "d_h_std": float(finite_dh.std(unbiased=False).item()) if finite_dh.numel() else float("nan"),
+                "d_h_median": float(finite_dh.median().item()) if finite_dh.numel() else float("nan"),
+                "p_v_mean": float(pv_t.mean().item()),
+                "p_v_std": float(pv_t.std(unbiased=False).item()),
+                "p_v_median": float(pv_t.median().item()),
+                "max_abs_err": float(max_err),
+            }
+            if h_old_list:
+                h_t = torch.tensor(h_old_list, dtype=torch.float32)
+                ke_t = torch.tensor(k_eff_old_list, dtype=torch.float32)
+                rec["h_old_mean"] = float(h_t.mean().item())
+                rec["k_eff_old_mean"] = float(ke_t.mean().item())
+            else:
+                rec["h_old_mean"] = float("nan")
+                rec["k_eff_old_mean"] = float("nan")
+            for m_name in extra_pos_map:
+                ep_t = torch.tensor(extra_p_lists[m_name], dtype=torch.float32)
+                ed_t = torch.tensor(extra_dh_lists[m_name], dtype=torch.float32)
+                fin_ed = ed_t[torch.isfinite(ed_t)]
+                rec[f"p_{m_name}_mean"] = float(ep_t.mean().item())
+                rec[f"d_h_{m_name}_mean"] = (
+                    float(fin_ed.mean().item()) if fin_ed.numel() else float("nan")
+                )
+            dilution_stats_sink.append(rec)
 
         valid_queries = None
         if bias_additive_mask is not None:
